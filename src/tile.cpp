@@ -530,6 +530,8 @@ NJ2K_NOINLINE bool decode_blocks(Tile& t, T1& t1, const Messages& msg) noexcept
     });
 }
 
+NJ2K_NOINLINE bool decode_sparse_rgb_components(Tile&, T1&, const Messages&, bool&) noexcept;
+
 // Clear a large sparse owned component in one sequential pass, then keep the original
 // block-validation order while avoiding redundant strided stores for its empty blocks.
 NJ2K_NOINLINE bool decode_sparse_zeroed_component(Tile& t, T1& t1, const Messages& msg, bool& used) noexcept
@@ -538,6 +540,11 @@ NJ2K_NOINLINE bool decode_sparse_zeroed_component(Tile& t, T1& t1, const Message
     if (!t.owned_coefficients || t.numcomps != 1 || t.in->selected ||
         t.comps[0].params.style->qmfbid == 1 ||
         std::uint64_t(t.comps[0].data_w) * t.comps[0].data_h < (1u << 18)) {
+        // Dispatch the exceptional large RGB case here, outside the hot caller's locals and control flow.
+        if (t.owned_coefficients && t.numcomps == 3 && !t.in->selected &&
+            t.comps[0].data_w >= 2048 && t.comps[0].data_h >= 2048) {
+            return decode_sparse_rgb_components(t, t1, msg, used);
+        }
         return true;
     }
     std::uint64_t empty_area = 0, all_area = 0;
@@ -561,6 +568,60 @@ NJ2K_NOINLINE bool decode_sparse_zeroed_component(Tile& t, T1& t1, const Message
         }
         return decode_store(t1, b, dst, stride, reversible, stepsize, msg);
     });
+}
+
+// Independently qualify large owned RGB component planes.
+// Clear a plane when at least half its coefficients belong to empty code-blocks.
+NJ2K_NOINLINE bool decode_sparse_rgb_components(Tile& t, T1& t1, const Messages& msg, bool& used) noexcept
+{
+    used = false;
+    if (!t.owned_coefficients || t.numcomps != 3 || t.in->selected || t.in->reduce || t.in->layers || t.in->cut) {
+        return true;
+    }
+    const TileComp& first = t.comps[0];
+    for (std::uint32_t c = 0; c < 3; ++c) {
+        const TileComp& tc = t.comps[c];
+        const SizComponent& shape = t.in->mh->comps[c];
+        const std::uint64_t area = std::uint64_t(tc.data_w) * tc.data_h;
+        if (tc.params.style->qmfbid == 1 || !tc.data || shape.prec != 8 || shape.sgnd ||
+            shape.dx != 1 || shape.dy != 1 || tc.data_w != first.data_w || tc.data_h != first.data_h ||
+            tc.data_w < 2048 || tc.data_h < 2048 || area > SIZE_MAX / sizeof(std::int32_t)) {
+            return true;
+        }
+    }
+    std::uint32_t cleared = 0;
+    for (std::uint32_t c = 0; c < 3; ++c) {
+        Tile view = t;
+        view.numcomps = 1;
+        view.comps = t.comps + c;
+        std::uint64_t empty_area = 0, all_area = 0;
+        if (!for_each_cblk(view, [&](const T1Block& b, std::int32_t*, std::uint32_t, bool, float) noexcept {
+            const std::uint64_t area = std::uint64_t(b.w) * b.h;
+            all_area += area;
+            if (!b.nchunks) empty_area += area;
+            return true;
+        })) return false;
+        if (all_area && empty_area >= all_area - all_area / 2) cleared |= 1u << c;
+    }
+    if (!cleared) return true;
+    for (std::uint32_t c = 0; c < 3; ++c) {
+        TileComp& tc = t.comps[c];
+        if (cleared & (1u << c)) {
+            std::memset(tc.data, 0, std::size_t(tc.data_w) * tc.data_h * sizeof(std::int32_t));
+        }
+    }
+    used = true;
+    for (std::uint32_t c = 0; c < 3; ++c) {
+        Tile view = t;
+        view.numcomps = 1;
+        view.comps = t.comps + c;
+        if (!for_each_cblk(view, [&](const T1Block& b, std::int32_t* dst, std::uint32_t stride,
+                                    bool reversible, float stepsize) noexcept {
+            if ((cleared & (1u << c)) && !b.nchunks) return t1_empty_cblk_ok(b, msg);
+            return decode_store(t1, b, dst, stride, reversible, stepsize, msg);
+        })) return false;
+    }
+    return true;
 }
 
 // Tier-1 of the code-blocks [first, last) of the walk, for one part of a threaded tile; false at a block
