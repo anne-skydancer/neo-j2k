@@ -55,6 +55,12 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#ifdef NJ2K_STAGE_TIMING
+#include <chrono>
+namespace nj2k::detail {
+extern double g_stage_ns[4];
+}
+#endif
 
 #include "parallel.h"
 
@@ -687,6 +693,9 @@ nj2k_status_t Tile::decode_samples(T1& t1, void* dwt_scratch, const std::uint32_
                                    const Messages& msg, const TileJobs* tj) noexcept
 {
     // Tier-1 (opj_t1_decode_cblks, whole tile), component by component
+#ifdef NJ2K_STAGE_TIMING
+    const auto stage_t0 = std::chrono::steady_clock::now();
+#endif
     if (tj) {
         if (const nj2k_status_t st = t1_jobs(*this, *tj, msg); st != NJ2K_OK) {
             return st;
@@ -697,6 +706,11 @@ nj2k_status_t Tile::decode_samples(T1& t1, void* dwt_scratch, const std::uint32_
             return NJ2K_E_DATA;
         }
     }
+#ifdef NJ2K_STAGE_TIMING
+    const auto stage_t1 = std::chrono::steady_clock::now();
+    g_stage_ns[2] += std::chrono::duration<double, std::nano>(stage_t1 - stage_t0).count();
+    const auto stage_t2 = std::chrono::steady_clock::now();
+#endif
 
     // the inverse wavelet up to the resolution decoded (opj_tcd_dwt_decode)
     for (std::uint32_t compno = 0; compno < numcomps; ++compno) {
@@ -730,6 +744,9 @@ nj2k_status_t Tile::decode_samples(T1& t1, void* dwt_scratch, const std::uint32_
                             dwt_scratch, *tj->jobs);
         }
     }
+#ifdef NJ2K_STAGE_TIMING
+    g_stage_ns[3] += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - stage_t2).count();
+#endif
 
     // the colour transform (opj_tcd_mct_decode)
     const TileCoding& coding = *in->params[0].coding;
