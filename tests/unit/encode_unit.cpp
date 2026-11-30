@@ -1101,31 +1101,39 @@ void test_limits_and_states()
 
 void test_threads()
 {
-    // Below the crossover, lending a pool must be free: no dispatch and identical bytes.
+    // Check both sides of the 16,384-sample area cutoff, both transforms, RGB and RGBA.
+    // Rectangular orientations below and at the cutoff catch accidental side-length tests;
+    // retain 256 x 256 coverage at the former cutoff as well.
     ThreadPool pool(7);
-    {
-        Job one(128, 128, 3);
-        Job many(128, 128, 3);
-        const nj2k_executor_t ex = pool.executor(8);
-        CHECK(nj2k_encoder_set_executor(many.codec, &ex));
-        const std::uint64_t before = pool.batches();
-        CHECK(one.run() && many.run());
-        CHECK(many.sink.bytes == one.sink.bytes);
-        CHECK(pool.batches() == before);
-    }
-
-    // At and above 256 x 256, component wavelets and Tier-1 code-block batches use the executor;
-    // every supported concurrency must still produce the serial codestream byte for byte.
-    Job serial(256, 256, 3);
-    CHECK(serial.run());
-    for (const std::uint32_t concurrency : {2U, 4U, 8U, 16U, 64U}) {
-        Job many(256, 256, 3);
-        const nj2k_executor_t ex = pool.executor(concurrency);
-        CHECK(nj2k_encoder_set_executor(many.codec, &ex));
-        const std::uint64_t before = pool.batches();
-        CHECK_MSG(many.run(), "encoder with %u threads: %s", concurrency, nj2k_status_string(many.status()));
-        CHECK_MSG(pool.batches() > before, "encoder with %u threads did not use its executor", concurrency);
-        CHECK_MSG(many.sink.bytes == serial.sink.bytes, "encoder with %u threads changed the codestream", concurrency);
+    const std::pair<int, int> dimensions[] = {
+        {64, 64}, {127, 129}, {129, 127}, {128, 128}, {64, 256}, {256, 64}, {128, 129}, {256, 256}
+    };
+    for (const auto& dims : dimensions) {
+        const bool dispatched = std::uint64_t(dims.first) * dims.second >= (std::uint64_t(1) << 14);
+        for (const int comps : {3, 4}) {
+            for (const bool reversible : {true, false}) {
+                Job serial(dims.first, dims.second, comps);
+                serial.p.irreversible = reversible ? 0 : 1;
+                serial.p.tcp_rates[0] = reversible ? 0.0f : 20.0f;
+                CHECK(serial.run());
+                for (const std::uint32_t concurrency : {2U, 4U, 8U, 16U, 64U}) {
+                    Job many(dims.first, dims.second, comps);
+                    many.p.irreversible = reversible ? 0 : 1;
+                    many.p.tcp_rates[0] = reversible ? 0.0f : 20.0f;
+                    const nj2k_executor_t ex = pool.executor(concurrency);
+                    CHECK(nj2k_encoder_set_executor(many.codec, &ex));
+                    const std::uint64_t before = pool.batches();
+                    CHECK_MSG(many.run(), "%dx%d c%d %s with %u threads: %s", dims.first, dims.second,
+                              comps, reversible ? "5/3" : "9/7", concurrency, nj2k_status_string(many.status()));
+                    CHECK_MSG((pool.batches() > before) == dispatched,
+                              "%dx%d c%d %s with %u threads: wrong executor dispatch", dims.first, dims.second,
+                              comps, reversible ? "5/3" : "9/7", concurrency);
+                    CHECK_MSG(many.sink.bytes == serial.sink.bytes,
+                              "%dx%d c%d %s with %u threads: changed codestream", dims.first, dims.second,
+                              comps, reversible ? "5/3" : "9/7", concurrency);
+                }
+            }
+        }
     }
 
     // The executor is copied, can be taken back, and malformed descriptions are refused.
