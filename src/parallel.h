@@ -29,9 +29,9 @@ inline constexpr std::uint32_t kMaxJobs = 64;
 // microseconds an executor needs to start and join them (performance.md section 6), as in an image of
 // many small tiles.
 inline constexpr std::uint64_t kParallelTileFloor = std::uint64_t(1) << 18;
-// Encoding has substantially more Tier-1 work per sample than decoding. The floor matches
-// OpenJPEG's threading crossover: from one 128 x 128 component on, encode is multithreaded; below
-// it (through 64 x 64) executor dispatch remains a loss.
+// Encoding has substantially more Tier-1 work per sample than decoding. Borrow the executor
+// from 16,384 samples per component (128 x 128 or the same rectangular area); smaller images
+// remain on the calling thread.
 inline constexpr std::uint64_t kParallelEncodeFloor = std::uint64_t(1) << 14;
 // Inside such a tile, a wavelet level is split from this area (samples of the level) on; smaller
 // levels run on the calling thread, as before. An estimate (not probed on its own): it applies only
