@@ -360,9 +360,32 @@ inline const char* tile_part_departure(std::span<const std::uint8_t> cs, const t
     return nullptr;
 }
 
+// A tile that holds no sample of any component (subsampling wider than the tile): no resolution of it
+// has a precinct (ISO 15444-1 B.6), so it has no packet.
+inline bool tile_without_samples(const test::MainHeader& mh, std::uint64_t tile)
+{
+    const std::uint64_t p = tile % mh.tiles_x(), q = tile / mh.tiles_x();
+    auto clip = [](std::uint64_t v, std::uint64_t lo, std::uint64_t hi) { return v < lo ? lo : v > hi ? hi : v; };
+    const std::uint64_t tx0 = clip(mh.xtosiz + p * mh.xtsiz, mh.xosiz, mh.xsiz);
+    const std::uint64_t ty0 = clip(mh.ytosiz + q * mh.ytsiz, mh.yosiz, mh.ysiz);
+    const std::uint64_t tx1 = clip(mh.xtosiz + (p + 1) * mh.xtsiz, mh.xosiz, mh.xsiz);
+    const std::uint64_t ty1 = clip(mh.ytosiz + (q + 1) * mh.ytsiz, mh.yosiz, mh.ysiz);
+    for (std::size_t c = 0; c < mh.xrsiz.size() && c < mh.yrsiz.size(); ++c) {
+        const std::uint64_t dx = mh.xrsiz[c], dy = mh.yrsiz[c];
+        if (dx == 0 || dy == 0) {
+            return false;
+        }
+        if ((tx0 + dx - 1) / dx < (tx1 + dx - 1) / dx && (ty0 + dy - 1) / dy < (ty1 + dy - 1) / dy) {
+            return false;
+        }
+    }
+    return !mh.xrsiz.empty();
+}
+
 // The departure a whole codestream shows for a decode, or null: the main header's, any tile-part
-// header's, or DP-3, a tile whose tile-parts arrived without data bytes and whose packet headers
-// are packed in PPM or PPT (neo-j2k decodes it, OpenJPEG refuses it).
+// header's, DP-3, a tile whose tile-parts arrived without data bytes and whose packet headers are
+// packed in PPM or PPT, or DP-21, a tile without a sample whose tile-parts hold data bytes (neo-j2k
+// decodes both, OpenJPEG refuses them).
 inline const char* decode_departure(std::span<const std::uint8_t> cs, std::uint32_t reduce)
 {
     const MainHeaderDepartures main = main_header_departures(cs, reduce);
@@ -396,6 +419,9 @@ inline const char* decode_departure(std::span<const std::uint8_t> cs, std::uint3
     for (std::size_t t = 0; t < bytes.size(); ++t) {
         if (seen[t] && bytes[t] == 0 && packed[t]) {
             return "DP-3: a tile whose tile-parts hold no data bytes, its packet headers in PPM or PPT";
+        }
+        if (seen[t] && bytes[t] != 0 && tile_without_samples(*mh, t)) {
+            return "DP-21: a tile without a sample of any component, whose tile-parts hold data bytes";
         }
     }
     return nullptr;

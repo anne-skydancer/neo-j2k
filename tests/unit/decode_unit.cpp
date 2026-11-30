@@ -2125,6 +2125,60 @@ void test_dp20()
     CHECK_MSG(cuts > 0 && decoded > 0, "DP-20: %zu cuts, %zu decoded", cuts, decoded);
 }
 
+// DP-21: a tile that holds no sample of any component, whose tile-parts hold data bytes. With a
+// horizontal subsampling of 33, columns 1, 3, 5 and 7 of tile_64_of_16.j2k's tiles (16 wide) hold no
+// sample: the oracle refuses the first of them, and neo-j2k's samples are the oracle's on the stream
+// without their tile-parts. The resolution reported for the component is not compared: it is the last
+// tile's (as in OpenJPEG), and a tile without samples has decoded none.
+void test_dp21()
+{
+    Bytes in = corpus_file("tile_64_of_16.j2k");
+    if (in.empty()) {
+        return;
+    }
+    in[43] = 33;  // XRsiz of the one component
+    const auto mh = parse_main_header(in);
+    CHECK(mh && mh->csiz == 1 && mh->xrsiz[0] == 33 && mh->tiles_x() == 8 && mh->tiles_y() == 8);
+    if (!mh) {
+        return;
+    }
+    Bytes without(in.begin(), in.begin() + std::ptrdiff_t(mh->end));
+    std::size_t removed = 0;
+    for (const auto& tp : scan_tile_parts(in, *mh)) {
+        if (tp.tile % 2 != 0) {
+            ++removed;
+            CHECK(tp.end > tp.data);
+            continue;
+        }
+        without.insert(without.end(), in.begin() + std::ptrdiff_t(tp.sot), in.begin() + std::ptrdiff_t(tp.end));
+    }
+    without.insert(without.end(), {0xFF, 0xD9});
+    CHECK(removed == 32);
+
+    auto oracle = make_oracle_backend();
+    auto neo = make_neoj2k_backend();
+    for (Mode mode : {Mode::Plain, Mode::Viewer}) {
+        for (int r = 0; r <= 2; ++r) {
+            Request rq;
+            rq.mode = mode;
+            rq.reduce = r;
+            rq.capture = true;
+            rq.data = in.data();
+            rq.size = in.size();
+            // if the oracle comes to decode it, the departure goes
+            CHECK_MSG(!oracle->decode(rq).ok, "%s reduce %d: the oracle", mode_name(mode), r);
+            const Outcome a = neo->decode(rq);
+            rq.data = without.data();
+            rq.size = without.size();
+            const Outcome b = oracle->decode(rq);
+            CHECK_MSG(a.ok && b.ok && !a.planes.empty() && a.planes == b.planes && a.u8_hash == b.u8_hash,
+                      "%s reduce %d: neo-j2k %s, oracle %s",
+                      mode_name(mode), r, a.ok ? "decodes" : a.last_error.c_str(),
+                      b.ok ? "decodes" : b.last_error.c_str());
+        }
+    }
+}
+
 // The viewer's path in CI: one codec for every file and reduce level (its header held while the main
 // header is the same), the Second Life limits, NJ2K_REDUCE_CLAMP, non-strict, 8-bit planes with guard
 // bytes, sized once nj2k_get_decoded_dimensions() accepts the header: every decode equals the
@@ -3059,6 +3113,7 @@ int main(int argc, char** argv)
     test_dp13();
     test_dp15();
     test_dp20();
+    test_dp21();
     test_memory_decode();
     test_large_generated();
     test_mct_unpaired();
