@@ -8,6 +8,13 @@ and C++ source `0535cc9b9c68909c6244dca95db3ec9123f20d06`. Runtime decoder sourc
 include the partial-download correction. The Rust changes for this run extend only
 the test adapter and benchmark drivers to select strictness explicitly.
 
+This report preserves a dated, single-threaded, warmed, batched snapshot. The
+Linux comparison produces I32 decode planes; the Windows comparison produces
+interleaved U8 pixels. A [separate benchmark dashboard](https://neo-j2k-live-benchmark-annes.roomyginger64.chatgpt.site/)
+tracks later warm/cold CPU data-cache measurements at one and eight codec threads;
+its full corpus coverage remains incomplete. Compare results within matching
+inputs, output formats and timing protocols.
+
 ## Three-way measurements
 
 The timed reference is a clean checkout of upstream OpenJPEG 2.5.4 at
@@ -55,7 +62,7 @@ python tools/kdu_bench/compare.py --viewer <verified-Firestorm-81788.exe> --depe
 The README performance section is reproduced below. Units, request lifecycle and
 toolchain differ between the Linux I32 comparison and Windows U8 comparison.
 
-## Performance
+## November 27 benchmark snapshot
 
 Measured on **2026-11-27**, after the partial-download correction, on an AMD Ryzen 9
 9950X3D with one thread pinned to one logical CPU. The three-way tables use Linux/WSL2
@@ -123,7 +130,7 @@ bytes are compared before and after timing.
 
 ### neo-j2k, neoj2k-rust and KDU
 
-Separate **Windows** measurements use the same current C++ and Rust sources,
+Separate **Windows** measurements use the same C++ and Rust source commits listed above,
 caller-owned interleaved U8 output and fresh serial decoders. C++ uses MSVC Release
 AVX2, Rust uses release x86-64-v3/fat LTO, and KDU is the recovered Kakadu 8.6.1
 `set_fast` path from Firestorm 81788. The adapter supports whole-file lossless

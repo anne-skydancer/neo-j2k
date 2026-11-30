@@ -118,7 +118,16 @@ accepting invalid input, neo-j2k follows the standard and lists the departure wi
 - ASan, UBSan, ThreadSanitizer and MemorySanitizer builds;
 - libFuzzer targets under ClusterFuzzLite on every PR and nightly.
 
-## Performance
+## November 27 benchmark snapshot
+
+These dated results apply to the source commits and configurations listed below.
+They use single-threaded, warmed, batched measurements: Linux decode produces I32
+planes, while the separate Windows comparison produces interleaved U8 pixels.
+
+A [separate benchmark dashboard](https://neo-j2k-live-benchmark-annes.roomyginger64.chatgpt.site/)
+tracks later measurements with warm and cold CPU data-cache conditions and one or
+eight codec threads. Its full corpus coverage remains incomplete. Compare results
+within matching inputs, output formats and timing protocols.
 
 Measured on **2026-11-27**, after the partial-download correction, on an AMD Ryzen 9
 9950X3D with one thread pinned to one logical CPU. The three-way tables use Linux/WSL2
@@ -186,7 +195,7 @@ bytes are compared before and after timing.
 
 ### neo-j2k, neoj2k-rust and KDU
 
-Separate **Windows** measurements use the same current C++ and Rust sources,
+Separate **Windows** measurements use the same C++ and Rust source commits listed above,
 caller-owned interleaved U8 output and fresh serial decoders. C++ uses MSVC Release
 AVX2, Rust uses release x86-64-v3/fat LTO, and KDU is the recovered Kakadu 8.6.1
 `set_fast` path from Firestorm 81788. The adapter supports whole-file lossless
