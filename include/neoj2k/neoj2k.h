@@ -2158,7 +2158,7 @@ NJ2K_API NJ2K_BOOL NJ2K_CALLCONV nj2k_decoder_set_retained_bytes(nj2k_codec_t *p
  * Without an executor everything runs on the calling thread, as before. A decoder calls it only for
  * a tile whose largest component has 2^18 samples or more (512 x 512), and to clear an image plane of
  * 4 MiB or more that the first tile written into it does not cover (a multi-tile image). An encoder
- * calls it from 2^16 samples (256 x 256). Smaller work stays on the calling thread.
+ * calls it from 2^14 samples (128 x 128). Smaller work stays on the calling thread.
  *
  * Busy or idle is the host's decision: lend the executor only when the host has idle cores, for
  * example when its decode queue holds fewer jobs than it has workers, and lend nothing when the queue
@@ -2203,7 +2203,7 @@ NJ2K_API NJ2K_BOOL NJ2K_CALLCONV nj2k_decoder_set_executor(nj2k_codec_t *p_codec
         const nj2k_executor_t *executor);
 
 /**
- * Lends an encoder the same host executor, or takes it back with NULL. Images from 256 x 256 use it for
+ * Lends an encoder the same host executor, or takes it back with NULL. Images from 128 x 128 use it for
  * independent component wavelets and Tier-1 code-blocks; small images remain on the calling thread.
  * The produced codestream bytes and diagnostic order do not depend on concurrency. The executor's
  * user pointer must remain valid through nj2k_encode().

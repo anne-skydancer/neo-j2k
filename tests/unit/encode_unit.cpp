@@ -1101,11 +1101,12 @@ void test_limits_and_states()
 
 void test_threads()
 {
-    // Below the crossover, lending a pool must be free: no dispatch and identical bytes.
+    // Below the crossover (through 64 x 64, OpenJPEG's floor being 128 x 128), lending a pool
+    // must be free: no dispatch and identical bytes.
     ThreadPool pool(7);
     {
-        Job one(128, 128, 3);
-        Job many(128, 128, 3);
+        Job one(64, 64, 3);
+        Job many(64, 64, 3);
         const nj2k_executor_t ex = pool.executor(8);
         CHECK(nj2k_encoder_set_executor(many.codec, &ex));
         const std::uint64_t before = pool.batches();
@@ -1114,12 +1115,12 @@ void test_threads()
         CHECK(pool.batches() == before);
     }
 
-    // At and above 256 x 256, component wavelets and Tier-1 code-block batches use the executor;
+    // At and above 128 x 128, component wavelets and Tier-1 code-block batches use the executor;
     // every supported concurrency must still produce the serial codestream byte for byte.
-    Job serial(256, 256, 3);
+    Job serial(128, 128, 3);
     CHECK(serial.run());
     for (const std::uint32_t concurrency : {2U, 4U, 8U, 16U, 64U}) {
-        Job many(256, 256, 3);
+        Job many(128, 128, 3);
         const nj2k_executor_t ex = pool.executor(concurrency);
         CHECK(nj2k_encoder_set_executor(many.codec, &ex));
         const std::uint64_t before = pool.batches();
