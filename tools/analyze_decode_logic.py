@@ -51,6 +51,8 @@ def main():
     parser.add_argument('csv', nargs='+')
     parser.add_argument('--json', required=True)
     parser.add_argument('--summary-csv')
+    parser.add_argument('--min-improvement', type=float,
+                        help='fail if any successful size/kind/reduce bucket improves by less than this percent')
     args = parser.parse_args()
     results = [analyze(path) for path in args.csv]
     Path(args.json).write_text(json.dumps(results, indent=2) + '\n')
@@ -73,6 +75,14 @@ def main():
                       f"improvement={row['improvement_percent']:+.3f}% control={row['control_percent']}")
     if any(result['hash_status_mismatches'] or result['allocation_mismatches'] for result in results):
         raise SystemExit(1)
+    if args.min_improvement is not None:
+        below = [(result['file'], bucket) for result in results for bucket in result['buckets']
+                 if bucket['improvement_percent'] < args.min_improvement]
+        for path, bucket in below:
+            print(f"BELOW TARGET {path}: {bucket['bucket']} {bucket['kind']} r{bucket['reduce']} "
+                  f"{bucket['improvement_percent']:+.3f}% < {args.min_improvement:.3f}%")
+        if below:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

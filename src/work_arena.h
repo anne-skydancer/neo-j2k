@@ -36,7 +36,26 @@ public:
     void set_budget(std::uint64_t bytes) noexcept { budget_ = bytes; }
 
     // Uninitialised memory, or nullptr when the budget or the allocator refuses (failed()).
-    void* allocate(std::size_t size, std::size_t alignment = 16) noexcept;
+    void* allocate(std::size_t size, std::size_t alignment = 16) noexcept
+    {
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > 64 || size > SIZE_MAX / 2) {
+            budget_failed_ = true;
+            return nullptr;
+        }
+        if (current_) {
+            const std::uintptr_t at = (reinterpret_cast<std::uintptr_t>(cur_) + alignment - 1) &
+                                      ~std::uintptr_t(alignment - 1);
+            const std::uintptr_t end = reinterpret_cast<std::uintptr_t>(end_);
+            if (at <= end && size <= end - at) {
+                cur_ = reinterpret_cast<std::uint8_t*>(at + size);
+                const std::uint64_t used = used_before_ +
+                    std::size_t(cur_ - reinterpret_cast<std::uint8_t*>(current_));
+                if (used > high_water_) high_water_ = used;
+                return reinterpret_cast<void*>(at);
+            }
+        }
+        return allocate_slow(size, alignment);
+    }
 
     template <class T>
     T* make_array(std::size_t n) noexcept
@@ -94,6 +113,7 @@ private:
     static constexpr std::size_t kLargestBlock = 1024 * 1024;
 
     bool enter(Block* b) noexcept;
+    void* allocate_slow(std::size_t size, std::size_t alignment) noexcept;
     std::size_t used_now() const noexcept;
 
     const Allocator* allocator_ = nullptr;

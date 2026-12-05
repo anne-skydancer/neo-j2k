@@ -507,6 +507,16 @@ static void opj_t1_dec_sigpass_mqc_64x64_vsc(
     opj_t1_dec_sigpass_mqc_internal(t1, bpno, OPJ_TRUE, 64, 64, 66);
 }
 
+static void opj_t1_dec_sigpass_mqc_16x16_novsc(opj_t1_t* t1, OPJ_INT32 bpno)
+{
+    opj_t1_dec_sigpass_mqc_internal(t1, bpno, OPJ_FALSE, 16, 16, 18);
+}
+
+static void opj_t1_dec_sigpass_mqc_16x16_vsc(opj_t1_t* t1, OPJ_INT32 bpno)
+{
+    opj_t1_dec_sigpass_mqc_internal(t1, bpno, OPJ_TRUE, 16, 16, 18);
+}
+
 static void opj_t1_dec_sigpass_mqc_generic_novsc(
     opj_t1_t *t1,
     OPJ_INT32 bpno)
@@ -534,6 +544,11 @@ static void opj_t1_dec_sigpass_mqc(
         } else {
             opj_t1_dec_sigpass_mqc_64x64_novsc(t1, bpno);
         }
+    } else if (t1->w == 16 && t1->h == 16) {
+        if (cblksty & J2K_CCP_CBLKSTY_VSC)
+            opj_t1_dec_sigpass_mqc_16x16_vsc(t1, bpno);
+        else
+            opj_t1_dec_sigpass_mqc_16x16_novsc(t1, bpno);
     } else {
         if (cblksty & J2K_CCP_CBLKSTY_VSC) {
             opj_t1_dec_sigpass_mqc_generic_vsc(t1, bpno);
@@ -685,6 +700,29 @@ static void opj_t1_dec_refpass_mqc_64x64(
     opj_t1_dec_refpass_mqc_internal(t1, bpno, 64, 64, 66);
 }
 
+static void opj_t1_dec_refpass_mqc_16x16(opj_t1_t* t1, OPJ_INT32 bpno)
+{
+    // Four fixed rows avoid a bit-scan and variable row-index calculation per sample.
+    OPJ_INT32* data = t1->data;
+    opj_flag_t* flagsp = &t1->flags[19];
+    opj_mqc_t* mqc = &t1->mqc;
+    DOWNLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+    const OPJ_INT32 poshalf = (1 << bpno) >> 1;
+    OPJ_UINT32 v;
+    for (OPJ_UINT32 k = 0; k < 16; k += 4, data += 48, flagsp += 2) {
+        for (OPJ_UINT32 i = 0; i < 16; ++i, ++data, ++flagsp) {
+            opj_flag_t flags = *flagsp;
+            if ((flags & ~(flags >> 17) & 0x2490U) == 0) continue;
+            opj_t1_dec_refpass_step_mqc_macro(flags, data, 16, 0, mqc, curctx, v, a, c, ct, poshalf);
+            opj_t1_dec_refpass_step_mqc_macro(flags, data, 16, 1, mqc, curctx, v, a, c, ct, poshalf);
+            opj_t1_dec_refpass_step_mqc_macro(flags, data, 16, 2, mqc, curctx, v, a, c, ct, poshalf);
+            opj_t1_dec_refpass_step_mqc_macro(flags, data, 16, 3, mqc, curctx, v, a, c, ct, poshalf);
+            *flagsp = flags;
+        }
+    }
+    UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+}
+
 static void opj_t1_dec_refpass_mqc_generic(
     opj_t1_t *t1,
     OPJ_INT32 bpno)
@@ -698,6 +736,8 @@ static void opj_t1_dec_refpass_mqc(
 {
     if (t1->w == 64 && t1->h == 64) {
         opj_t1_dec_refpass_mqc_64x64(t1, bpno);
+    } else if (t1->w == 16 && t1->h == 16) {
+        opj_t1_dec_refpass_mqc_16x16(t1, bpno);
     } else {
         opj_t1_dec_refpass_mqc_generic(t1, bpno);
     }
@@ -872,6 +912,16 @@ static void opj_t1_dec_clnpass_64x64_vsc(
     opj_t1_dec_clnpass_internal(t1, bpno, OPJ_TRUE, 64, 64, 66);
 }
 
+static void opj_t1_dec_clnpass_16x16_novsc(opj_t1_t* t1, OPJ_INT32 bpno)
+{
+    opj_t1_dec_clnpass_internal(t1, bpno, OPJ_FALSE, 16, 16, 18);
+}
+
+static void opj_t1_dec_clnpass_16x16_vsc(opj_t1_t* t1, OPJ_INT32 bpno)
+{
+    opj_t1_dec_clnpass_internal(t1, bpno, OPJ_TRUE, 16, 16, 18);
+}
+
 static void opj_t1_dec_clnpass_generic_novsc(
     opj_t1_t *t1,
     OPJ_INT32 bpno)
@@ -899,6 +949,11 @@ static void opj_t1_dec_clnpass(
         } else {
             opj_t1_dec_clnpass_64x64_novsc(t1, bpno);
         }
+    } else if (t1->w == 16 && t1->h == 16) {
+        if (cblksty & J2K_CCP_CBLKSTY_VSC)
+            opj_t1_dec_clnpass_16x16_vsc(t1, bpno);
+        else
+            opj_t1_dec_clnpass_16x16_novsc(t1, bpno);
     } else {
         if (cblksty & J2K_CCP_CBLKSTY_VSC) {
             opj_t1_dec_clnpass_generic_vsc(t1, bpno);

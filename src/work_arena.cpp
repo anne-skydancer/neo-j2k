@@ -28,16 +28,10 @@ std::size_t WorkArena::used_now() const noexcept
     return current_ ? std::size_t(used_before_) + std::size_t(cur_ - reinterpret_cast<std::uint8_t*>(current_)) : 0;
 }
 
-void* WorkArena::allocate(std::size_t size, std::size_t alignment) noexcept
+// The common retained-block bump is inline. This path traverses kept blocks or
+// grows the arena; allocation order, budgets and high-water accounting are unchanged.
+void* WorkArena::allocate_slow(std::size_t size, std::size_t alignment) noexcept
 {
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > 64) {
-        budget_failed_ = true;
-        return nullptr;
-    }
-    if (size > SIZE_MAX / 2) {
-        budget_failed_ = true;
-        return nullptr;
-    }
     for (;;) {
         if (current_) {
             const std::uintptr_t at = align_up(reinterpret_cast<std::uintptr_t>(cur_), alignment);

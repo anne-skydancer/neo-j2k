@@ -1,5 +1,9 @@
 # Decode logic optimization — 2026-12-05
 
+This is the historical `a83b6f0` measurement. The subsequent
+[partial-request corrections](decode-partial-bench-2026-12-05.md) record the
+follow-up implementation and its separate acceptance checks.
+
 Baseline: main `0b5283d`, including PRs #41 and #42. Candidate:
 `codex/decode-common-logic`. The target is a repeatable 1.5–2% reduction in
 decode time across image-size buckets, with output/status and allocation

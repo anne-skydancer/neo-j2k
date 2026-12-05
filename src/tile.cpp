@@ -74,6 +74,7 @@ constexpr std::uint32_t kOpjCblkDecSize = 88;     // sizeof(opj_tcd_cblk_dec_t)
 
 inline std::int32_t int_ceildiv(std::int32_t a, std::int32_t b) noexcept
 {
+    if (b == 1) return a;
     return static_cast<std::int32_t>((static_cast<std::int64_t>(a) + b - 1) / b);
 }
 inline std::int32_t int_ceildivpow2(std::int32_t a, std::int32_t b) noexcept
@@ -176,7 +177,7 @@ nj2k_status_t Tile::init(const TileInput& input, WorkArena& arena, const Message
         }
     }
 
-    comps = arena.make_array<TileComp>(numcomps);
+    comps = arena.raw_array<TileComp>(numcomps);
     if (!comps) {
         return arena_status(arena);
     }
@@ -202,7 +203,7 @@ nj2k_status_t Tile::init(const TileInput& input, WorkArena& arena, const Message
         }
         tc.minimum_num_resolutions = style.numresolutions - input.reduce;
         tc.dc_shift = sc.sgnd ? 0 : static_cast<std::int32_t>(1u << (sc.prec - 1));
-        tc.res = arena.make_array<Resolution>(tc.numresolutions);
+        tc.res = arena.raw_array<Resolution>(tc.numresolutions);
         if (!tc.res) {
             return arena_status(arena);
         }
@@ -299,13 +300,18 @@ nj2k_status_t Tile::init(const TileInput& input, WorkArena& arena, const Message
                     params.quant->step(step_index, expn, mant);
                     // Delta_b of equation E-3: pow(2.0, n) is exact, as ldexp is; pow2 builds the same
                     // double from its exponent bits, without the C runtime's ldexp (a call per band)
-                    band.stepsize = static_cast<float>((1.0 + mant / 2048.0) * pow2(Rb - static_cast<std::int32_t>(expn)));
+                    // Only reconstructed irreversible bands consume Delta_b. Packet parsing still
+                    // needs Mb for every band, including resolutions discarded by reduction.
+                    band.stepsize = 0.0f;
+                    if (style.qmfbid == 0 && resno < tc.minimum_num_resolutions) {
+                        band.stepsize = static_cast<float>((1.0 + mant / 2048.0) * pow2(Rb - static_cast<std::int32_t>(expn)));
+                    }
                     // Mb of equation E-2
                     band.numbps = static_cast<std::int32_t>(expn) + static_cast<std::int32_t>(params.quant->numgbits) - 1;
                 }
                 band.precincts = nullptr;
                 if (nb_precincts > 0U) {
-                    band.precincts = arena.make_array<Precinct>(nb_precincts);
+                    band.precincts = arena.raw_array<Precinct>(nb_precincts);
                     if (!band.precincts) {
                         return arena_status(arena);
                     }
@@ -374,6 +380,8 @@ std::size_t Tile::dwt_scratch_bytes_needed(std::uint32_t parts) const noexcept
             continue;
         }
         const TileComp& tc = comps[c];
+        // The LL band is already reconstructed by Tier-1; no inverse level needs scratch.
+        if (tc.minimum_num_resolutions <= 1) continue;
         ResRect rects[kMaxResolutions];
         for (std::uint32_t r = 0; r < tc.minimum_num_resolutions; ++r) {
             rects[r] = ResRect{tc.res[r].x0, tc.res[r].y0, tc.res[r].x1, tc.res[r].y1};
@@ -782,8 +790,9 @@ nj2k_status_t Tile::decode_samples(T1& t1, void* dwt_scratch, const std::uint32_
             continue;
         }
         TileComp& tc = comps[compno];
-        ResRect rects[kMaxResolutions];
         const std::uint32_t numres = resno_decoded[compno] + 1;
+        if (numres <= 1) continue;
+        ResRect rects[kMaxResolutions];
         for (std::uint32_t r = 0; r < numres && r < tc.numresolutions; ++r) {
             rects[r] = ResRect{tc.res[r].x0, tc.res[r].y0, tc.res[r].x1, tc.res[r].y1};
         }

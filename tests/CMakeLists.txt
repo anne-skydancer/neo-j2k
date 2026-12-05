@@ -23,6 +23,8 @@ endfunction()
 nj2k_test_program(nj2k_diff tools/nj2k_diff.cpp)
 nj2k_test_program(nj2k_conformance tools/nj2k_conformance.cpp)
 nj2k_test_program(nj2k_api_unit unit/api_unit.cpp)
+nj2k_test_program(nj2k_arena_unit unit/arena_unit.cpp)
+nj2k_test_program(nj2k_work_arena_unit unit/work_arena_unit.cpp)
 # The zero-bit-plane value shortcut against the frozen threshold decoder and exact Bio state.
 nj2k_test_program(nj2k_t2_unit unit/t2_unit.cpp)
 # stage 1b: the header model and the limits, through the API and the library's internals (included
@@ -101,6 +103,8 @@ function(nj2k_add_test name)
 endfunction()
 
 nj2k_add_test(api_unit nj2k_api_unit)
+nj2k_add_test(arena_unit nj2k_arena_unit)
+nj2k_add_test(work_arena_unit nj2k_work_arena_unit)
 nj2k_add_test(t2_unit nj2k_t2_unit)
 nj2k_add_test(decode_unit nj2k_decode_unit "${NJ2K_CORPUS}")
 nj2k_add_test(viewer_memory_prefixes nj2k_diff compare --a neoj2k --b neoj2k-memory
