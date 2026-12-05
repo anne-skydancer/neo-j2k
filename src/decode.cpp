@@ -65,6 +65,20 @@
 #include "parallel.h"
 #include "tile.h"
 
+#ifdef NJ2K_STAGE_TIMING
+#include <chrono>
+#include <cstdio>
+namespace nj2k::detail {
+// audit-build stage timers: 0=setup 1=packets 2=tier1 3=wavelet (accumulated ns)
+double g_stage_ns[4] = {0, 0, 0, 0};
+}  // namespace nj2k::detail
+extern "C" void nj2k_stage_reset() { for (auto& v : nj2k::detail::g_stage_ns) v = 0; }
+extern "C" void nj2k_stage_report(const char* tag) {
+    std::printf("%s setup=%.2f packets=%.2f tier1=%.2f wavelet=%.2f\n", tag, nj2k::detail::g_stage_ns[0] / 1e3,
+                nj2k::detail::g_stage_ns[1] / 1e3, nj2k::detail::g_stage_ns[2] / 1e3, nj2k::detail::g_stage_ns[3] / 1e3);
+}
+#endif
+
 namespace nj2k::detail {
 
 namespace {
@@ -1377,6 +1391,9 @@ struct Walk {
         in.strict = d.strict;
         in.selected = d.selected_mask;
         in.ppm = mh.has_ppm ? &ppm : nullptr;
+#ifdef NJ2K_STAGE_TIMING
+        const auto stage_t0 = std::chrono::steady_clock::now();
+#endif
         if (const nj2k_status_t st = merge_ppt(*tw, ov, in.has_ppt, in.ppt); st != NJ2K_OK) {
             return st;
         }
@@ -1389,6 +1406,10 @@ struct Walk {
             msg.emit(Messages::Error, "Cannot decode tile, memory error\n");
             return st;
         }
+#ifdef NJ2K_STAGE_TIMING
+        const auto stage_t1 = std::chrono::steady_clock::now();
+        g_stage_ns[0] += std::chrono::duration<double, std::nano>(stage_t1 - stage_t0).count();
+#endif
         // opj_j2k_decode_tile: the tile needs data (DP-3: or packed packet headers)
         if (!decodable(tile, tw)) {
             return NJ2K_E_DATA;
@@ -1400,7 +1421,14 @@ struct Walk {
         // data that ends inside a packet makes no truncation of its own: when the bytes were cut,
         // the tile-part's length or the markers after it say so; when they were not, the packets
         // claim more than their tile-part holds (damage, decoded as OpenJPEG does, with a warning)
+#ifdef NJ2K_STAGE_TIMING
+        const auto stage_t2 = std::chrono::steady_clock::now();
+#endif
         nj2k_status_t st = t.read_packets(d.work, msg, resno);
+#ifdef NJ2K_STAGE_TIMING
+        const auto stage_t3 = std::chrono::steady_clock::now();
+        g_stage_ns[1] += std::chrono::duration<double, std::nano>(stage_t3 - stage_t2).count();
+#endif
         // the samples: the image's planes when the tile is the image, else the decoder's buffer
         if (st == NJ2K_OK) {
             st = attach_samples(t, whole_image);
