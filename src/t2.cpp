@@ -57,6 +57,7 @@
 #include <cstring>
 
 #include "tile.h"
+#include "t2_tags.h"
 
 namespace nj2k::detail {
 
@@ -78,17 +79,6 @@ inline std::uint32_t uint_floordivpow2(std::uint32_t a, std::uint32_t b) noexcep
 inline std::uint32_t uint64_ceildiv_res_uint32(std::uint64_t a, std::uint64_t b) noexcept
 {
     return static_cast<std::uint32_t>((a + b - 1) / b);
-}
-
-inline std::uint32_t uint_ceildivpow2(std::uint32_t a, std::uint32_t b) noexcept
-{
-    return static_cast<std::uint32_t>((a + (std::uint64_t(1) << b) - 1U) >> b);
-}
-
-inline std::uint32_t uint_adds(std::uint32_t a, std::uint32_t b) noexcept
-{
-    const std::uint64_t sum = std::uint64_t(a) + b;
-    return static_cast<std::uint32_t>(-static_cast<std::int32_t>(sum >> 32)) | static_cast<std::uint32_t>(sum);
 }
 
 inline std::uint32_t uint_floorlog2(std::uint32_t a) noexcept
@@ -878,10 +868,7 @@ bool read_packet_header(T2& t2, const PacketPos& pi, bool& is_data_present, cons
             }
             // a code-block not yet included: the zero bit-plane tag tree
             if (!l_cblk->numsegs) {
-                std::uint32_t i = 0;
-                while (!tgt_decode(bio, prc->imsb, cblkno, static_cast<std::int32_t>(i))) {
-                    ++i;
-                }
+                const std::uint32_t i = tag_tree_value(bio, prc->imsb, cblkno) + 1;
                 if (static_cast<std::uint32_t>(band->numbps) + 1 < i) {
                     // as OpenJPEG (pull request 1488): no overflow, a large count
                     l_cblk->numbps = static_cast<std::uint32_t>(band->numbps + 1 - static_cast<int>(i));
@@ -1174,45 +1161,34 @@ nj2k_status_t Tile::read_packets(WorkArena& arena, const Messages& msg, std::uin
     const std::uint32_t bound = npocs ? npocs : 1;
 
     // opj_get_all_encoding_parameters: the tile's area, the most resolutions and precincts
-    const std::uint32_t p = in->tile % mh.tw, q = in->tile / mh.tw;
-    const std::uint32_t l_tx0 = mh.tx0 + p * mh.tdx, l_ty0 = mh.ty0 + q * mh.tdy;
-    const std::uint32_t tx0_ = l_tx0 > mh.x0 ? l_tx0 : mh.x0;
-    const std::uint32_t tx1_ = uint_min(uint_adds(l_tx0, mh.tdx), mh.x1);
-    const std::uint32_t ty0_ = l_ty0 > mh.y0 ? l_ty0 : mh.y0;
-    const std::uint32_t ty1_ = uint_min(uint_adds(l_ty0, mh.tdy), mh.y1);
+    // Tile::init already clipped and validated this geometry, including every
+    // component's resolution and precinct grid. The packet iterator uses that
+    // same grid; do not reconstruct it for a second time here.
+    const std::uint32_t tx0_ = static_cast<std::uint32_t>(x0), ty0_ = static_cast<std::uint32_t>(y0);
+    const std::uint32_t tx1_ = static_cast<std::uint32_t>(x1), ty1_ = static_cast<std::uint32_t>(y1);
     std::uint32_t max_prec = 0, max_res = 0;
-    PiComp* pcomps = arena.make_array<PiComp>(numcomps);
+    PiComp* pcomps = arena.raw_array<PiComp>(numcomps);
     if (!pcomps) {
         return arena.budget_failed() ? NJ2K_E_LIMIT : NJ2K_E_NO_MEMORY;
     }
     for (std::uint32_t compno = 0; compno < numcomps; ++compno) {
         const SizComponent& sc = mh.comps[compno];
-        const CodingStyle& style = *in->params[compno].style;
+        const TileComp& tc = comps[compno];
         PiComp& pc = pcomps[compno];
         pc.dx = sc.dx;
         pc.dy = sc.dy;
-        pc.numresolutions = style.numresolutions;
-        pc.resolutions = arena.make_array<PiResolution>(style.numresolutions);
+        pc.numresolutions = tc.numresolutions;
+        pc.resolutions = arena.raw_array<PiResolution>(tc.numresolutions);
         if (!pc.resolutions) {
             return arena.budget_failed() ? NJ2K_E_LIMIT : NJ2K_E_NO_MEMORY;
         }
-        const std::uint32_t tcx0 = ceildiv(tx0_, sc.dx), tcy0 = ceildiv(ty0_, sc.dy);
-        const std::uint32_t tcx1 = ceildiv(tx1_, sc.dx), tcy1 = ceildiv(ty1_, sc.dy);
-        if (style.numresolutions > max_res) {
-            max_res = style.numresolutions;
+        if (tc.numresolutions > max_res) {
+            max_res = tc.numresolutions;
         }
-        std::uint32_t level_no = style.numresolutions;
-        for (std::uint32_t resno = 0; resno < style.numresolutions; ++resno) {
-            --level_no;
-            const std::uint32_t pdx = style.precincts[resno] & 0xFu, pdy = style.precincts[resno] >> 4;
-            const std::uint32_t rx0 = uint_ceildivpow2(tcx0, level_no), ry0 = uint_ceildivpow2(tcy0, level_no);
-            const std::uint32_t rx1 = uint_ceildivpow2(tcx1, level_no), ry1 = uint_ceildivpow2(tcy1, level_no);
-            const std::uint32_t px0 = uint_floordivpow2(rx0, pdx) << pdx, py0 = uint_floordivpow2(ry0, pdy) << pdy;
-            const std::uint32_t px1 = uint_ceildivpow2(rx1, pdx) << pdx, py1 = uint_ceildivpow2(ry1, pdy) << pdy;
-            const std::uint32_t pw = (rx0 == rx1) ? 0 : ((px1 - px0) >> pdx);
-            const std::uint32_t ph = (ry0 == ry1) ? 0 : ((py1 - py0) >> pdy);
-            pc.resolutions[resno] = PiResolution{pdx, pdy, pw, ph};
-            const std::uint32_t product = pw * ph;
+        for (std::uint32_t resno = 0; resno < tc.numresolutions; ++resno) {
+            const Resolution& res = tc.res[resno];
+            pc.resolutions[resno] = PiResolution{res.pdx, res.pdy, res.pw, res.ph};
+            const std::uint32_t product = res.pw * res.ph;
             if (product > max_prec) {
                 max_prec = product;
             }

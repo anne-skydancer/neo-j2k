@@ -13,15 +13,10 @@ std::uintptr_t align_up(std::uintptr_t v, std::size_t alignment) noexcept
 
 }  // namespace
 
-void* Arena::allocate(std::size_t size, std::size_t alignment) noexcept
+// The common retained-block bump is inline. Keep growth, budget checks and the
+// separate large-block policy on this original slow path.
+void* Arena::allocate_slow(std::size_t size, std::size_t alignment) noexcept
 {
-    if (size == 0) {
-        return nullptr;
-    }
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > kMaxAlignment) {
-        failure_ = Failure::memory;
-        return nullptr;
-    }
     if (cur_) {
         const std::uintptr_t at = align_up(reinterpret_cast<std::uintptr_t>(cur_), alignment);
         if (at <= reinterpret_cast<std::uintptr_t>(end_) && size <= reinterpret_cast<std::uintptr_t>(end_) - at) {

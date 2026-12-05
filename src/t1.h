@@ -143,6 +143,12 @@ struct alignas(64) T1 {
 
     static constexpr std::size_t kMaxData = 4096;   // samples of the largest code-block
     static constexpr std::size_t kMaxFlags = 3078;  // (1024 + 2) x (4 / 4 + 2), the largest flag area
+    static constexpr std::size_t kPadding = 2;
+
+    bool holds(std::size_t n) const noexcept
+    {
+        return cblkdata_size >= kPadding && n <= cblkdata_size - kPadding;
+    }
 
     // The fixed buffers (data, flags), once; false when the allocator refuses.
     bool ready(const Allocator& alloc) noexcept;

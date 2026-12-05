@@ -30,7 +30,26 @@ public:
     void set_budget(std::uint64_t bytes) noexcept { budget_ = bytes; }
 
     // Uninitialised memory, or nullptr when the budget or the allocator refuses (failure()).
-    void* allocate(std::size_t size, std::size_t alignment = 16) noexcept;
+    void* allocate(std::size_t size, std::size_t alignment = 16) noexcept
+    {
+        if (size == 0) {
+            return nullptr;
+        }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > kMaxAlignment) {
+            failure_ = Failure::memory;
+            return nullptr;
+        }
+        if (cur_) {
+            const std::uintptr_t at = (reinterpret_cast<std::uintptr_t>(cur_) + alignment - 1) &
+                                      ~std::uintptr_t(alignment - 1);
+            const std::uintptr_t end = reinterpret_cast<std::uintptr_t>(end_);
+            if (at <= end && size <= end - at) {
+                cur_ = reinterpret_cast<std::uint8_t*>(at + size);
+                return reinterpret_cast<void*>(at);
+            }
+        }
+        return allocate_slow(size, alignment);
+    }
 
     // n value-initialised elements, or nullptr (n == 0 gives nullptr too). The arena never runs
     // destructors, so only types that need none live in it.
@@ -79,6 +98,8 @@ private:
     };
     static constexpr std::size_t kFirstBlock = 2048;
     static constexpr std::size_t kLargestBlock = 64 * 1024;
+
+    void* allocate_slow(std::size_t size, std::size_t alignment) noexcept;
 
     const Allocator* allocator_ = nullptr;
     Block* blocks_ = nullptr;

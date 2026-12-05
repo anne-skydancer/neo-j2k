@@ -110,7 +110,22 @@ struct Quantization {
     std::uint16_t steps[kMaxBands];  // exponent << 11 | mantissa; "none" has mantissa 0
 
     // A band's exponent and mantissa, as OpenJPEG derives them (derived: from band 0).
-    void step(std::uint32_t band, std::uint32_t& expn, std::uint32_t& mant) const noexcept;
+    void step(std::uint32_t band, std::uint32_t& expn, std::uint32_t& mant) const noexcept
+    {
+        if (qntsty == kQntDerived) {
+            const std::int32_t e0 = steps[0] >> 11;
+            const std::int32_t e = band == 0 ? e0 : e0 - std::int32_t((band - 1) / 3);
+            expn = e > 0 ? std::uint32_t(e) : 0;
+            mant = steps[0] & 0x7FFu;
+            return;
+        }
+        if (band < nbands) {
+            expn = steps[band] >> 11;
+            mant = steps[band] & 0x7FFu;
+        } else {
+            expn = mant = 0;
+        }
+    }
 };
 
 // One progression order change (POC), as read; bounds are applied where it is used.
@@ -287,6 +302,7 @@ inline std::uint64_t psot0_data_length(std::uint64_t bytes_after_sod, bool ends_
 
 inline std::uint32_t ceildiv(std::uint32_t a, std::uint32_t b) noexcept
 {
+    if (b == 1) return a;
     return std::uint32_t((std::uint64_t(a) + b - 1) / b);
 }
 inline std::uint32_t ceildivpow2(std::uint32_t a, std::uint32_t e) noexcept
