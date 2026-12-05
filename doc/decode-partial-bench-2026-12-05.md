@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause -->
+<!-- Copyright (c) 2026, Anne Skydancer (neo-j2k) -->
+
 # Partial-request decode corrections — 2026-12-05
 
 Baseline: main `0b5283d`, including PRs #41 and #42. This follows the earlier

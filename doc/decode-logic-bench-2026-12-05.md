@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause -->
+<!-- Copyright (c) 2026, Anne Skydancer (neo-j2k) -->
+
 # Decode logic optimization — 2026-12-05
 
 This is the historical `a83b6f0` measurement. The subsequent
