@@ -448,10 +448,13 @@ bool for_each_cblk(Tile& t, F&& f) noexcept
             for (std::uint32_t bandno = 0; bandno < res.numbands; ++bandno) {
                 const Band& band = res.bands[bandno];
                 const std::uint32_t np = res.pw * res.ph;
+                // Tile geometry is fixed during this walk. Snapshot the band's bounds
+                // before callbacks decode into the coefficient buffers.
+                const BandInterest interest = band_interest(tc, resno, band.bandno);
                 for (std::uint32_t precno = 0; precno < np; ++precno) {
                     const Precinct& prc = band.precincts[precno];
-                    if (!area_of_interest(tc, resno, band.bandno, std::uint32_t(prc.x0), std::uint32_t(prc.y0),
-                                          std::uint32_t(prc.x1), std::uint32_t(prc.y1))) {
+                    if (!interest.intersects(std::uint32_t(prc.x0), std::uint32_t(prc.y0),
+                                             std::uint32_t(prc.x1), std::uint32_t(prc.y1))) {
                         continue;
                     }
                     const std::uint32_t nb = prc.cw * prc.ch;
@@ -462,8 +465,8 @@ bool for_each_cblk(Tile& t, F&& f) noexcept
                         const std::int32_t cx0 = imax(cbx, prc.x0), cy0 = imax(cby, prc.y0);
                         const std::int32_t cx1 = imin(cbx + (1 << res.cblkw_expn), prc.x1);
                         const std::int32_t cy1 = imin(cby + (1 << res.cblkh_expn), prc.y1);
-                        if (!area_of_interest(tc, resno, band.bandno, std::uint32_t(cx0), std::uint32_t(cy0),
-                                              std::uint32_t(cx1), std::uint32_t(cy1))) {
+                        if (!interest.intersects(std::uint32_t(cx0), std::uint32_t(cy0),
+                                                 std::uint32_t(cx1), std::uint32_t(cy1))) {
                             continue;
                         }
                         T1Block b{};

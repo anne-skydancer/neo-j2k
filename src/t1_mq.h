@@ -175,6 +175,9 @@ inline constexpr MqContexts kMqContextsInit = mq_contexts_init();
     NJ2K_T1_TRACE_DECISION((curctx) - (mqc)->ctx.slot, d); \
 }
 #else
+// Select the interval directly. Masking both alternatives made MSVC emit two
+// conditional moves and an OR; this needs one. Keep the code-register update
+// masked: selecting both registers encouraged a data-dependent branch instead.
 #define opj_mqc_decode_macro(d, mqc, curctx, a, c, ct) \
 { \
     const std::uint32_t w_ = *(curctx); \
@@ -187,7 +190,7 @@ inline constexpr MqContexts kMqContextsInit = mq_contexts_init();
     const std::uint32_t nw_ = nj2k::detail::kMqWords.w[flip_ ? (w_ >> 24) : ((w_ >> 17) & 0x7FU)]; \
     *(curctx) = (lps_ | (std::uint32_t)(a < 0x8000U)) ? nw_ : w_; \
     c -= (qe_ << 16) & ~lm_; \
-    a = (a & ~lm_) | (qe_ & lm_); \
+    a = lps_ ? qe_ : a; \
     opj_mqc_renorm_always_macro(mqc, a, c, ct); \
     NJ2K_T1_TRACE_DECISION((curctx) - (mqc)->ctx.slot, d); \
 }

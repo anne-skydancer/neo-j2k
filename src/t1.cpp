@@ -81,7 +81,7 @@ using opj_flag_t = std::uint32_t;
 using opj_mqc_t = Mqc;
 using opj_t1_t = T1;
 constexpr OPJ_BOOL OPJ_TRUE = 1, OPJ_FALSE = 0;
-constexpr OPJ_UINT32 OPJ_COMMON_CBLK_DATA_EXTRA = 2;
+constexpr OPJ_UINT32 OPJ_COMMON_CBLK_DATA_EXTRA = T1::kPadding;
 constexpr OPJ_UINT32 J2K_CCP_CBLKSTY_LAZY = kCblkLazy, J2K_CCP_CBLKSTY_RESET = kCblkReset,
                      J2K_CCP_CBLKSTY_VSC = kCblkVsc, J2K_CCP_CBLKSTY_SEGSYM = kCblkSegsym;
 
@@ -128,6 +128,7 @@ static inline OPJ_UINT32 opj_mqc_raw_decode(opj_mqc_t *mqc)
 }
 
 
+// Keep the MQ registers local through full and partial stripes, then upload once at the pass's end.
 #define DOWNLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct) \
         OPJ_UINT32 *curctx = mqc->curctx; \
         OPJ_UINT32 c = mqc->c; \
@@ -379,26 +380,6 @@ static inline void opj_t1_dec_sigpass_step_raw(
     } \
 }
 
-static inline void opj_t1_dec_sigpass_step_mqc(
-    opj_t1_t *t1,
-    opj_flag_t *flagsp,
-    OPJ_INT32 *datap,
-    OPJ_INT32 oneplushalf,
-    OPJ_UINT32 ci,
-    OPJ_UINT32 flags_stride,
-    OPJ_UINT32 vsc)
-{
-    OPJ_UINT32 v;
-
-    opj_mqc_t *mqc = &(t1->mqc);       /* MQC component */
-    const OPJ_BYTE *const zc = mqc->lut_ctxno_zc_orient;
-    OPJ_UINT32 chi = 0;
-    opj_t1_dec_sigpass_step_mqc_macro(*flagsp, chi, zc, flagsp, flags_stride, datap,
-                                      0, ci, mqc, mqc->curctx,
-                                      v, mqc->a, mqc->c, mqc->ct, oneplushalf, vsc);
-    *flagsp |= chi;
-}
-
 static void opj_t1_dec_sigpass_raw(
     opj_t1_t *t1,
     OPJ_INT32 bpno,
@@ -498,15 +479,18 @@ static void opj_t1_dec_sigpass_raw(
                         } \
                 } \
         } \
-        UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
         if( k < h ) { \
             for (i = 0; i < l_w; ++i, ++data, ++flagsp) { \
                 for (j = 0; j < h - k; ++j) { \
-                        opj_t1_dec_sigpass_step_mqc(t1, flagsp, \
-                            data + j * l_w, oneplushalf, j, flags_stride, vsc); \
+                        OPJ_INT32* datap = data + j * l_w; \
+                        OPJ_UINT32 chi = 0; \
+                        opj_t1_dec_sigpass_step_mqc_macro(*flagsp, chi, zc, flagsp, flags_stride, datap, \
+                            0, j, mqc, curctx, v, a, c, ct, oneplushalf, vsc); \
+                        *flagsp |= chi; \
                 } \
             } \
         } \
+        UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
 }
 
 static void opj_t1_dec_sigpass_mqc_64x64_novsc(
@@ -589,21 +573,6 @@ static inline void opj_t1_dec_refpass_step_raw(
         data[ci*data_stride] += (v ^ (data[ci*data_stride] < 0)) ? poshalf : -poshalf; \
         flags |= T1_MU_THIS << (ci * 3U); \
     } \
-}
-
-static inline void opj_t1_dec_refpass_step_mqc(
-    opj_t1_t *t1,
-    opj_flag_t *flagsp,
-    OPJ_INT32 *datap,
-    OPJ_INT32 poshalf,
-    OPJ_UINT32 ci)
-{
-    OPJ_UINT32 v;
-
-    opj_mqc_t *mqc = &(t1->mqc);       /* MQC component */
-    opj_t1_dec_refpass_step_mqc_macro(*flagsp, datap, 0, ci,
-                                      mqc, mqc->curctx, v, mqc->a, mqc->c,
-                                      mqc->ct, poshalf);
 }
 
 static void opj_t1_dec_refpass_raw(
@@ -697,14 +666,16 @@ static void opj_t1_dec_refpass_raw(
                         } \
                 } \
         } \
-        UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
         if( k < h ) { \
             for (i = 0; i < l_w; ++i, ++data, ++flagsp) { \
                 for (j = 0; j < h - k; ++j) { \
-                        opj_t1_dec_refpass_step_mqc(t1, flagsp, data + j * l_w, poshalf, j); \
+                        OPJ_INT32* datap = data + j * l_w; \
+                        opj_t1_dec_refpass_step_mqc_macro(*flagsp, datap, 0, j, \
+                            mqc, curctx, v, a, c, ct, poshalf); \
                 } \
             } \
         } \
+        UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
 }
 
 static void opj_t1_dec_refpass_mqc_64x64(
@@ -758,26 +729,6 @@ static void opj_t1_dec_refpass_mqc(
             } \
         } while(0); \
     } \
-}
-
-static void opj_t1_dec_clnpass_step(
-    opj_t1_t *t1,
-    opj_flag_t *flagsp,
-    OPJ_INT32 *datap,
-    OPJ_INT32 oneplushalf,
-    OPJ_UINT32 ci,
-    OPJ_UINT32 vsc)
-{
-    OPJ_UINT32 v;
-
-    opj_mqc_t *mqc = &(t1->mqc);   /* MQC component */
-    const OPJ_BYTE *const zc = mqc->lut_ctxno_zc_orient;
-    OPJ_UINT32 chi = 0;
-    opj_t1_dec_clnpass_step_macro(OPJ_TRUE, OPJ_FALSE,
-                                  *flagsp, chi, zc, flagsp, t1->w + 2U, datap,
-                                  0, ci, mqc, mqc->curctx,
-                                  v, mqc->a, mqc->c, mqc->ct, oneplushalf, vsc);
-    *flagsp |= chi;
 }
 
 #define opj_t1_dec_clnpass_internal(t1, bpno, vsc, w, h, flags_stride) \
@@ -871,15 +822,19 @@ static void opj_t1_dec_clnpass_step(
             *flagsp = (flags | chi) & ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3); \
         } \
     } \
-    UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
     if( k < h ) { \
         for (i = 0; i < l_w; ++i, ++flagsp, ++data) { \
             for (j = 0; j < h - k; ++j) { \
-                opj_t1_dec_clnpass_step(t1, flagsp, data + j * l_w, oneplushalf, j, vsc); \
+                OPJ_INT32* datap = data + j * l_w; \
+                OPJ_UINT32 chi = 0; \
+                opj_t1_dec_clnpass_step_macro(OPJ_TRUE, OPJ_FALSE, *flagsp, chi, zc, flagsp, \
+                    flags_stride, datap, 0, j, mqc, curctx, v, a, c, ct, oneplushalf, vsc); \
+                *flagsp |= chi; \
             } \
             *flagsp &= ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3); \
         } \
     } \
+    UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
 }
 
 static void opj_t1_dec_clnpass_check_segsym(opj_t1_t *t1, OPJ_INT32 cblksty)
