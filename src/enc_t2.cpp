@@ -535,54 +535,63 @@ void rateallocate(const Messages& msg, EncTile& tile, const EncParams& p, std::u
 {
     double min = DBL_MAX;
     double max = 0;
+    bool any_rate_limited = false;
+    for (std::uint32_t layno = 0; layno < p.numlayers; ++layno) {
+        if (p.rates[layno] > 0.0f) {
+            any_rate_limited = true;
+            break;
+        }
+    }
 
-    for (std::uint32_t compno = 0; compno < tile.numcomps; compno++) {
-        EncComp& tilec = tile.comps[compno];
+    if (any_rate_limited) {
+        for (std::uint32_t compno = 0; compno < tile.numcomps; compno++) {
+            EncComp& tilec = tile.comps[compno];
 
-        for (std::uint32_t resno = 0; resno < tilec.numres; resno++) {
-            EncRes& res = tilec.res[resno];
+            for (std::uint32_t resno = 0; resno < tilec.numres; resno++) {
+                EncRes& res = tilec.res[resno];
 
-            for (std::uint32_t bandno = 0; bandno < res.numbands; bandno++) {
-                EncBand& band = res.bands[bandno];
+                for (std::uint32_t bandno = 0; bandno < res.numbands; bandno++) {
+                    EncBand& band = res.bands[bandno];
 
-                /* Skip empty bands */
-                if (band.empty()) {
-                    continue;
-                }
+                    /* Skip empty bands */
+                    if (band.empty()) {
+                        continue;
+                    }
 
-                for (std::uint32_t cblkno = 0; cblkno < band.cw * band.ch; cblkno++) {
-                    EncCblk* cblk = &band.cblks[cblkno];
+                    for (std::uint32_t cblkno = 0; cblkno < band.cw * band.ch; cblkno++) {
+                        EncCblk* cblk = &band.cblks[cblkno];
 
-                    for (std::uint32_t passno = 0; passno < cblk->totalpasses; passno++) {
-                        EncPass* pass = &cblk->passes[passno];
-                        std::int32_t dr;
-                        double dd, rdslope;
+                        for (std::uint32_t passno = 0; passno < cblk->totalpasses; passno++) {
+                            EncPass* pass = &cblk->passes[passno];
+                            std::int32_t dr;
+                            double dd, rdslope;
 
-                        if (passno == 0) {
-                            dr = static_cast<std::int32_t>(pass->rate);
-                            dd = pass->distortiondec;
-                        } else {
-                            dr = static_cast<std::int32_t>(pass->rate - cblk->passes[passno - 1].rate);
-                            dd = pass->distortiondec - cblk->passes[passno - 1].distortiondec;
-                        }
+                            if (passno == 0) {
+                                dr = static_cast<std::int32_t>(pass->rate);
+                                dd = pass->distortiondec;
+                            } else {
+                                dr = static_cast<std::int32_t>(pass->rate - cblk->passes[passno - 1].rate);
+                                dd = pass->distortiondec - cblk->passes[passno - 1].distortiondec;
+                            }
 
-                        if (dr == 0) {
-                            continue;
-                        }
+                            if (dr == 0) {
+                                continue;
+                            }
 
-                        rdslope = dd / dr;
-                        if (rdslope < min) {
-                            min = rdslope;
-                        }
+                            rdslope = dd / dr;
+                            if (rdslope < min) {
+                                min = rdslope;
+                            }
 
-                        if (rdslope > max) {
-                            max = rdslope;
-                        }
-                    } /* passno */
-                } /* cbklno */
-            } /* bandno */
-        } /* resno */
-    } /* compno */
+                            if (rdslope > max) {
+                                max = rdslope;
+                            }
+                        } /* passno */
+                    } /* cbklno */
+                } /* bandno */
+            } /* resno */
+        } /* compno */
+    }
 
     for (std::uint32_t layno = 0; layno < p.numlayers; layno++) {
         double lo = min;

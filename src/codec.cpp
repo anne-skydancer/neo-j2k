@@ -415,6 +415,8 @@ bool T1Parts::ensure(const Allocator& a, std::uint32_t parts) noexcept
                 more[i].flags = t1[i].flags;
                 more[i].cblkdata = t1[i].cblkdata;
                 more[i].cblkdata_size = t1[i].cblkdata_size;
+                more[i].data_cap = t1[i].data_cap;
+                more[i].flags_cap = t1[i].flags_cap;
             }
             a.release(t1, std::size_t(count) * sizeof(T1));
         }

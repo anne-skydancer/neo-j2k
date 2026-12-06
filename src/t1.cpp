@@ -480,13 +480,17 @@ static void opj_t1_dec_sigpass_raw(
                 } \
         } \
         if( k < h ) { \
+            const OPJ_UINT32 rem_ = h - k; \
             for (i = 0; i < l_w; ++i, ++data, ++flagsp) { \
-                for (j = 0; j < h - k; ++j) { \
-                        OPJ_INT32* datap = data + j * l_w; \
-                        OPJ_UINT32 chi = 0; \
-                        opj_t1_dec_sigpass_step_mqc_macro(*flagsp, chi, zc, flagsp, flags_stride, datap, \
-                            0, j, mqc, curctx, v, a, c, ct, oneplushalf, vsc); \
-                        *flagsp |= chi; \
+                opj_flag_t flags = *flagsp; \
+                if ((flags & 0x3FFFFU) != 0U) { \
+                    OPJ_UINT32 chi = 0; \
+                    for (j = 0; j < rem_; ++j) { \
+                        opj_t1_dec_sigpass_step_mqc_macro( \
+                            flags, chi, zc, flagsp, flags_stride, data, \
+                            l_w, j, mqc, curctx, v, a, c, ct, oneplushalf, vsc); \
+                    } \
+                    *flagsp = flags | chi; \
                 } \
             } \
         } \
@@ -505,6 +509,20 @@ static void opj_t1_dec_sigpass_mqc_64x64_vsc(
     OPJ_INT32 bpno)
 {
     opj_t1_dec_sigpass_mqc_internal(t1, bpno, OPJ_TRUE, 64, 64, 66);
+}
+
+static void opj_t1_dec_sigpass_mqc_32x32_novsc(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    opj_t1_dec_sigpass_mqc_internal(t1, bpno, OPJ_FALSE, 32, 32, 34);
+}
+
+static void opj_t1_dec_sigpass_mqc_32x32_vsc(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    opj_t1_dec_sigpass_mqc_internal(t1, bpno, OPJ_TRUE, 32, 32, 34);
 }
 
 static void opj_t1_dec_sigpass_mqc_16x16_novsc(opj_t1_t* t1, OPJ_INT32 bpno)
@@ -533,6 +551,73 @@ static void opj_t1_dec_sigpass_mqc_generic_vsc(
                                     t1->w + 2U);
 }
 
+// Single-stripe (1 <= h <= 4) flag update: no stripe exists above or below Row 1, so neither
+// north nor south neighbour words are touched and VSC has no effect.
+#define opj_t1_update_flags_short_macro(flags, chi, flagsp, ci, s) \
+{ \
+    flagsp[-1] |= T1_SIGMA_5 << (3U * (ci)); \
+    flags |= T1_SIGMA_4 << (3U * (ci)); \
+    chi |= ((s) << T1_CHI_1_I) << (3U * (ci)); \
+    flagsp[1] |= T1_SIGMA_3 << (3U * (ci)); \
+}
+
+#define opj_t1_dec_sigpass_step_short_macro(flags, chi, zc, flagsp, data, data_stride, ci, \
+                                            mqc, curctx, v, a, c, ct, oneplushalf) \
+{ \
+    if ((flags & ((T1_SIGMA_THIS | T1_PI_THIS) << ((ci) * 3U))) == 0U && \
+        (flags & (T1_SIGMA_NEIGHBOURS << ((ci) * 3U))) != 0U) { \
+        OPJ_UINT32 ctxt1 = opj_t1_getctxno_zc(zc, flags >> ((ci) * 3U)); \
+        opj_t1_setcurctx(curctx, ctxt1); \
+        opj_mqc_decode_macro(v, mqc, curctx, a, c, ct); \
+        if (v) { \
+            OPJ_UINT32 lu = opj_t1_getctxtno_sc_or_spb_index(flags | chi, flagsp[-1], flagsp[1], (ci)); \
+            OPJ_UINT32 ctxt2 = opj_t1_getctxno_sc(lu); \
+            OPJ_UINT32 spb = opj_t1_getspb(lu); \
+            opj_t1_setcurctx(curctx, ctxt2); \
+            opj_mqc_decode_macro(v, mqc, curctx, a, c, ct); \
+            v = v ^ spb; \
+            data[(ci) * (data_stride)] = v ? -oneplushalf : oneplushalf; \
+            opj_t1_update_flags_short_macro(flags, chi, flagsp, (ci), v); \
+        } \
+        flags |= T1_PI_THIS << ((ci) * 3U); \
+    } \
+}
+
+static void opj_t1_dec_sigpass_mqc_short(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    const OPJ_UINT32 l_w = t1->w;
+    const OPJ_UINT32 l_h = t1->h;
+    const OPJ_UINT32 flags_stride = l_w + 2U;
+    OPJ_INT32 *data = t1->data;
+    opj_flag_t *flagsp = &t1->flags[flags_stride + 1U];
+    opj_mqc_t *mqc = &(t1->mqc);
+    const OPJ_BYTE *const zc = mqc->lut_ctxno_zc_orient;
+    DOWNLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+    OPJ_UINT32 v;
+    const OPJ_INT32 one = 1 << bpno;
+    const OPJ_INT32 oneplushalf = one | (one >> 1);
+    for (OPJ_UINT32 i = 0; i < l_w; ++i, ++data, ++flagsp) {
+        opj_flag_t flags = *flagsp;
+        if (flags != 0U) {
+            OPJ_UINT32 chi = 0U;
+            opj_t1_dec_sigpass_step_short_macro(flags, chi, zc, flagsp, data, l_w, 0U, mqc, curctx, v, a, c, ct, oneplushalf);
+            if (l_h > 1U) {
+                opj_t1_dec_sigpass_step_short_macro(flags, chi, zc, flagsp, data, l_w, 1U, mqc, curctx, v, a, c, ct, oneplushalf);
+                if (l_h > 2U) {
+                    opj_t1_dec_sigpass_step_short_macro(flags, chi, zc, flagsp, data, l_w, 2U, mqc, curctx, v, a, c, ct, oneplushalf);
+                    if (l_h > 3U) {
+                        opj_t1_dec_sigpass_step_short_macro(flags, chi, zc, flagsp, data, l_w, 3U, mqc, curctx, v, a, c, ct, oneplushalf);
+                    }
+                }
+            }
+            *flagsp = flags | chi;
+        }
+    }
+    UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+}
+
 static void opj_t1_dec_sigpass_mqc(
     opj_t1_t *t1,
     OPJ_INT32 bpno,
@@ -544,11 +629,19 @@ static void opj_t1_dec_sigpass_mqc(
         } else {
             opj_t1_dec_sigpass_mqc_64x64_novsc(t1, bpno);
         }
+    } else if (t1->w == 32 && t1->h == 32) {
+        if (cblksty & J2K_CCP_CBLKSTY_VSC) {
+            opj_t1_dec_sigpass_mqc_32x32_vsc(t1, bpno);
+        } else {
+            opj_t1_dec_sigpass_mqc_32x32_novsc(t1, bpno);
+        }
     } else if (t1->w == 16 && t1->h == 16) {
         if (cblksty & J2K_CCP_CBLKSTY_VSC)
             opj_t1_dec_sigpass_mqc_16x16_vsc(t1, bpno);
         else
             opj_t1_dec_sigpass_mqc_16x16_novsc(t1, bpno);
+    } else if (t1->h <= 4U && t1->h != 0U) {
+        opj_t1_dec_sigpass_mqc_short(t1, bpno);
     } else {
         if (cblksty & J2K_CCP_CBLKSTY_VSC) {
             opj_t1_dec_sigpass_mqc_generic_vsc(t1, bpno);
@@ -668,8 +761,8 @@ static void opj_t1_dec_refpass_raw(
                         if( refm != 0 ) { \
                             OPJ_UINT32 bits = refm; \
                             do { \
-                                const OPJ_UINT32 sh = nj2k::detail::ctz32(bits) - 4U; /* 3 * ci */ \
-                                const OPJ_UINT32 ci = sh / 3U; \
+                                const OPJ_UINT32 sh = nj2k::detail::ctz32(bits) - 4U; /* 3 * ci in {0, 3, 6, 9} */ \
+                                const OPJ_UINT32 ci = (sh * 3U) >> 3U; \
                                 const OPJ_UINT32 ctxt = opj_t1_getctxno_mag(flags >> sh); \
                                 opj_t1_setcurctx(curctx, ctxt); \
                                 opj_mqc_decode_macro(v, mqc, curctx, a, c, ct); \
@@ -682,11 +775,14 @@ static void opj_t1_dec_refpass_raw(
                 } \
         } \
         if( k < h ) { \
+            const OPJ_UINT32 rem_ = h - k; \
             for (i = 0; i < l_w; ++i, ++data, ++flagsp) { \
-                for (j = 0; j < h - k; ++j) { \
-                        OPJ_INT32* datap = data + j * l_w; \
-                        opj_t1_dec_refpass_step_mqc_macro(*flagsp, datap, 0, j, \
-                            mqc, curctx, v, a, c, ct, poshalf); \
+                opj_flag_t flags = *flagsp; \
+                if ((flags & ~(flags >> 17) & 0x2490U) != 0U) { \
+                    for (j = 0; j < rem_; ++j) { \
+                        opj_t1_dec_refpass_step_mqc_macro(flags, data, l_w, j, mqc, curctx, v, a, c, ct, poshalf); \
+                    } \
+                    *flagsp = flags; \
                 } \
             } \
         } \
@@ -698,6 +794,13 @@ static void opj_t1_dec_refpass_mqc_64x64(
     OPJ_INT32 bpno)
 {
     opj_t1_dec_refpass_mqc_internal(t1, bpno, 64, 64, 66);
+}
+
+static void opj_t1_dec_refpass_mqc_32x32(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    opj_t1_dec_refpass_mqc_internal(t1, bpno, 32, 32, 34);
 }
 
 static void opj_t1_dec_refpass_mqc_16x16(opj_t1_t* t1, OPJ_INT32 bpno)
@@ -730,14 +833,51 @@ static void opj_t1_dec_refpass_mqc_generic(
     opj_t1_dec_refpass_mqc_internal(t1, bpno, t1->w, t1->h, t1->w + 2U);
 }
 
+static void opj_t1_dec_refpass_mqc_short(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    const OPJ_UINT32 l_w = t1->w;
+    const OPJ_UINT32 flags_stride = l_w + 2U;
+    OPJ_INT32 *data = t1->data;
+    opj_flag_t *flagsp = &t1->flags[flags_stride + 1U];
+    opj_mqc_t *mqc = &(t1->mqc);
+    DOWNLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+    OPJ_UINT32 v;
+    const OPJ_INT32 poshalf = (1 << bpno) >> 1;
+    for (OPJ_UINT32 i = 0; i < l_w; ++i, ++data, ++flagsp) {
+        const opj_flag_t flags = *flagsp;
+        const OPJ_UINT32 refm = flags & ~(flags >> 17) & 0x2490U;
+        if (refm != 0U) {
+            OPJ_UINT32 bits = refm;
+            do {
+                const OPJ_UINT32 sh = nj2k::detail::ctz32(bits) - 4U;
+                const OPJ_UINT32 ci = (sh * 3U) >> 3U;
+                const OPJ_UINT32 ctxt = opj_t1_getctxno_mag(flags >> sh);
+                opj_t1_setcurctx(curctx, ctxt);
+                opj_mqc_decode_macro(v, mqc, curctx, a, c, ct);
+                OPJ_INT32 *dp = data + ci * l_w;
+                *dp += (v ^ (*dp < 0)) ? poshalf : -poshalf;
+                bits &= bits - 1U;
+            } while (bits != 0U);
+            *flagsp = flags | (refm << 16);
+        }
+    }
+    UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+}
+
 static void opj_t1_dec_refpass_mqc(
     opj_t1_t *t1,
     OPJ_INT32 bpno)
 {
     if (t1->w == 64 && t1->h == 64) {
         opj_t1_dec_refpass_mqc_64x64(t1, bpno);
+    } else if (t1->w == 32 && t1->h == 32) {
+        opj_t1_dec_refpass_mqc_32x32(t1, bpno);
     } else if (t1->w == 16 && t1->h == 16) {
         opj_t1_dec_refpass_mqc_16x16(t1, bpno);
+    } else if (t1->h <= 4U && t1->h != 0U) {
+        opj_t1_dec_refpass_mqc_short(t1, bpno);
     } else {
         opj_t1_dec_refpass_mqc_generic(t1, bpno);
     }
@@ -863,15 +1003,17 @@ static void opj_t1_dec_refpass_mqc(
         } \
     } \
     if( k < h ) { \
+        const OPJ_UINT32 rem_ = h - k; \
         for (i = 0; i < l_w; ++i, ++flagsp, ++data) { \
-            for (j = 0; j < h - k; ++j) { \
-                OPJ_INT32* datap = data + j * l_w; \
-                OPJ_UINT32 chi = 0; \
-                opj_t1_dec_clnpass_step_macro(OPJ_TRUE, OPJ_FALSE, *flagsp, chi, zc, flagsp, \
-                    flags_stride, datap, 0, j, mqc, curctx, v, a, c, ct, oneplushalf, vsc); \
-                *flagsp |= chi; \
+            opj_flag_t flags = *flagsp; \
+            OPJ_UINT32 chi = 0; \
+            for (j = 0; j < rem_; ++j) { \
+                opj_t1_dec_clnpass_step_macro(OPJ_TRUE, OPJ_FALSE, \
+                                    flags, chi, zc, flagsp, flags_stride, data, \
+                                    l_w, j, mqc, curctx, \
+                                    v, a, c, ct, oneplushalf, vsc); \
             } \
-            *flagsp &= ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3); \
+            *flagsp = (flags | chi) & ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3); \
         } \
     } \
     UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct); \
@@ -912,6 +1054,20 @@ static void opj_t1_dec_clnpass_64x64_vsc(
     opj_t1_dec_clnpass_internal(t1, bpno, OPJ_TRUE, 64, 64, 66);
 }
 
+static void opj_t1_dec_clnpass_32x32_novsc(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    opj_t1_dec_clnpass_internal(t1, bpno, OPJ_FALSE, 32, 32, 34);
+}
+
+static void opj_t1_dec_clnpass_32x32_vsc(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    opj_t1_dec_clnpass_internal(t1, bpno, OPJ_TRUE, 32, 32, 34);
+}
+
 static void opj_t1_dec_clnpass_16x16_novsc(opj_t1_t* t1, OPJ_INT32 bpno)
 {
     opj_t1_dec_clnpass_internal(t1, bpno, OPJ_FALSE, 16, 16, 18);
@@ -938,6 +1094,115 @@ static void opj_t1_dec_clnpass_generic_vsc(
                                 t1->w + 2U);
 }
 
+#define opj_t1_dec_clnpass_step_short_macro(check_flags, partial, \
+                                            flags, chi, zc, flagsp, data, \
+                                            data_stride, ci, mqc, curctx, \
+                                            v, a, c, ct, oneplushalf) \
+{ \
+    if (!(check_flags) || !(flags & ((T1_SIGMA_THIS | T1_PI_THIS) << ((ci) * 3U)))) { \
+        do { \
+            if (!(partial)) { \
+                OPJ_UINT32 ctxt1 = opj_t1_getctxno_zc(zc, flags >> ((ci) * 3U)); \
+                opj_t1_setcurctx(curctx, ctxt1); \
+                opj_mqc_decode_macro(v, mqc, curctx, a, c, ct); \
+                if (!v) \
+                    break; \
+            } \
+            { \
+                OPJ_UINT32 lu = opj_t1_getctxtno_sc_or_spb_index(flags | chi, flagsp[-1], flagsp[1], (ci)); \
+                opj_t1_setcurctx(curctx, opj_t1_getctxno_sc(lu)); \
+                opj_mqc_decode_macro(v, mqc, curctx, a, c, ct); \
+                v = v ^ opj_t1_getspb(lu); \
+                data[(ci) * (data_stride)] = v ? -oneplushalf : oneplushalf; \
+                opj_t1_update_flags_short_macro(flags, chi, flagsp, (ci), v); \
+            } \
+        } while (0); \
+    } \
+}
+
+static void opj_t1_dec_clnpass_short(
+    opj_t1_t *t1,
+    OPJ_INT32 bpno)
+{
+    const OPJ_UINT32 l_w = t1->w;
+    const OPJ_UINT32 l_h = t1->h;
+    const OPJ_UINT32 flags_stride = l_w + 2U;
+    opj_mqc_t *mqc = &(t1->mqc);
+    const OPJ_BYTE *const zc = mqc->lut_ctxno_zc_orient;
+    OPJ_INT32 *data = t1->data;
+    opj_flag_t *flagsp = &t1->flags[flags_stride + 1U];
+    DOWNLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+    OPJ_UINT32 v;
+    const OPJ_INT32 one = 1 << bpno;
+    const OPJ_INT32 oneplushalf = one | (one >> 1);
+    if (l_h == 4U) {
+        OPJ_UINT32 runlen;
+        for (OPJ_UINT32 i = 0; i < l_w; ++i, ++data, ++flagsp) {
+            opj_flag_t flags = *flagsp;
+            OPJ_UINT32 chi = 0U;
+            if (flags == 0U) {
+                OPJ_UINT32 partial = OPJ_TRUE;
+                opj_t1_setcurctx(curctx, T1_CTXNO_AGG);
+                {
+                    OPJ_UINT32 run_;
+                    opj_mqc_agg_run_macro(run_, a, c, curctx, flagsp, l_w - i);
+                    if (run_ != 0U) {
+                        i += run_ - 1U;
+                        data += run_ - 1U;
+                        flagsp += run_ - 1U;
+                        continue;
+                    }
+                }
+                opj_mqc_decode_macro(v, mqc, curctx, a, c, ct);
+                if (!v) {
+                    continue;
+                }
+                opj_t1_setcurctx(curctx, T1_CTXNO_UNI);
+                opj_mqc_decode_macro(runlen, mqc, curctx, a, c, ct);
+                opj_mqc_decode_macro(v, mqc, curctx, a, c, ct);
+                runlen = (runlen << 1) | v;
+                switch (runlen) {
+                    case 0:
+                        opj_t1_dec_clnpass_step_short_macro(OPJ_FALSE, OPJ_TRUE, flags, chi, zc, flagsp, data, l_w, 0U, mqc, curctx, v, a, c, ct, oneplushalf);
+                        partial = OPJ_FALSE;
+                        /* FALLTHRU */
+                    case 1:
+                        opj_t1_dec_clnpass_step_short_macro(OPJ_FALSE, partial, flags, chi, zc, flagsp, data, l_w, 1U, mqc, curctx, v, a, c, ct, oneplushalf);
+                        partial = OPJ_FALSE;
+                        /* FALLTHRU */
+                    case 2:
+                        opj_t1_dec_clnpass_step_short_macro(OPJ_FALSE, partial, flags, chi, zc, flagsp, data, l_w, 2U, mqc, curctx, v, a, c, ct, oneplushalf);
+                        partial = OPJ_FALSE;
+                        /* FALLTHRU */
+                    case 3:
+                        opj_t1_dec_clnpass_step_short_macro(OPJ_FALSE, partial, flags, chi, zc, flagsp, data, l_w, 3U, mqc, curctx, v, a, c, ct, oneplushalf);
+                        break;
+                }
+            } else {
+                opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 0U, mqc, curctx, v, a, c, ct, oneplushalf);
+                opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 1U, mqc, curctx, v, a, c, ct, oneplushalf);
+                opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 2U, mqc, curctx, v, a, c, ct, oneplushalf);
+                opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 3U, mqc, curctx, v, a, c, ct, oneplushalf);
+            }
+            *flagsp = (flags | chi) & ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3);
+        }
+    } else {
+        for (OPJ_UINT32 i = 0; i < l_w; ++i, ++data, ++flagsp) {
+            opj_flag_t flags = *flagsp;
+            OPJ_UINT32 chi = 0U;
+            opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 0U, mqc, curctx, v, a, c, ct, oneplushalf);
+            if (l_h > 1U) {
+                opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 1U, mqc, curctx, v, a, c, ct, oneplushalf);
+                if (l_h > 2U) {
+                    opj_t1_dec_clnpass_step_short_macro(OPJ_TRUE, OPJ_FALSE, flags, chi, zc, flagsp, data, l_w, 2U, mqc, curctx, v, a, c, ct, oneplushalf);
+                }
+            }
+            *flagsp = (flags | chi) & ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3);
+        }
+    }
+    UPLOAD_MQC_VARIABLES(mqc, curctx, a, c, ct);
+}
+
 static void opj_t1_dec_clnpass(
     opj_t1_t *t1,
     OPJ_INT32 bpno,
@@ -949,11 +1214,19 @@ static void opj_t1_dec_clnpass(
         } else {
             opj_t1_dec_clnpass_64x64_novsc(t1, bpno);
         }
+    } else if (t1->w == 32 && t1->h == 32) {
+        if (cblksty & J2K_CCP_CBLKSTY_VSC) {
+            opj_t1_dec_clnpass_32x32_vsc(t1, bpno);
+        } else {
+            opj_t1_dec_clnpass_32x32_novsc(t1, bpno);
+        }
     } else if (t1->w == 16 && t1->h == 16) {
         if (cblksty & J2K_CCP_CBLKSTY_VSC)
             opj_t1_dec_clnpass_16x16_vsc(t1, bpno);
         else
             opj_t1_dec_clnpass_16x16_novsc(t1, bpno);
+    } else if (t1->h <= 4U && t1->h != 0U) {
+        opj_t1_dec_clnpass_short(t1, bpno);
     } else {
         if (cblksty & J2K_CCP_CBLKSTY_VSC) {
             opj_t1_dec_clnpass_generic_vsc(t1, bpno);
@@ -966,12 +1239,19 @@ static void opj_t1_dec_clnpass(
 
 #undef opj_t1_setcurctx
 
-// opj_t1_allocate_buffers, on the decoder's fixed buffers (T1::ready): the coefficients cleared,
-// the flags cleared with OpenJPEG's guard rows and the partial last stripe marked
-void allocate_buffers(opj_t1_t* t1, OPJ_UINT32 w, OPJ_UINT32 h)
+// opj_t1_allocate_buffers, on the decoder's fixed buffers (T1::ready_for): the coefficients cleared,
+// the flags cleared with OpenJPEG's guard rows and the partial last stripe marked (for single-stripe
+// non-BYPASS blocks 1 <= h <= 4, only Row 1 is read or written, so clearing Row 1 suffices).
+void allocate_buffers(opj_t1_t* t1, OPJ_UINT32 w, OPJ_UINT32 h, bool lazy)
 {
     std::memset(t1->data, 0, std::size_t(w) * h * sizeof(OPJ_INT32));
     const OPJ_UINT32 flags_stride = w + 2U;
+    if (h >= 1U && h <= 4U && !lazy) {
+        std::memset(t1->flags + flags_stride, 0, flags_stride * sizeof(opj_flag_t));
+        t1->w = w;
+        t1->h = h;
+        return;
+    }
     const OPJ_UINT32 flags_height = (h + 3U) / 4U;
     const OPJ_UINT32 flagssize = (flags_height + 2U) * flags_stride;
     std::memset(t1->flags, 0, flagssize * sizeof(opj_flag_t));
@@ -1013,17 +1293,35 @@ bool bitplanes_ok(const T1Block& b, const Messages& msg) noexcept
 
 }  // namespace
 
-bool T1::ready(const Allocator& alloc) noexcept
+bool T1::ready_for(const Allocator& alloc, std::uint32_t need_data, std::uint32_t need_flags) noexcept
 {
-    if (data) {
+    if (data && need_data <= data_cap && need_flags <= flags_cap) {
         return true;
     }
-    data = static_cast<std::int32_t*>(alloc.allocate(kMaxData * sizeof(std::int32_t), 64));
-    flags = static_cast<std::uint32_t*>(alloc.allocate(kMaxFlags * sizeof(std::uint32_t), 64));
-    if (!data || !flags) {
-        release(alloc);
+    std::uint32_t cap_d, cap_f;
+    if (need_data <= 256U && need_flags <= 128U) {
+        cap_d = 256U;
+        cap_f = 128U;
+    } else if (need_data <= 1024U && need_flags <= 512U) {
+        cap_d = 1024U;
+        cap_f = 512U;
+    } else {
+        cap_d = static_cast<std::uint32_t>(kMaxData);
+        cap_f = static_cast<std::uint32_t>(kMaxFlags);
+    }
+    const std::size_t data_bytes = std::size_t(cap_d) * sizeof(std::int32_t);
+    const std::size_t flags_bytes = std::size_t(cap_f) * sizeof(std::uint32_t);
+    auto* raw = static_cast<std::uint8_t*>(alloc.allocate(data_bytes + flags_bytes, 64));
+    if (!raw) {
         return false;
     }
+    if (data) {
+        alloc.release(data, std::size_t(data_cap) * sizeof(std::int32_t) + std::size_t(flags_cap) * sizeof(std::uint32_t));
+    }
+    data = reinterpret_cast<std::int32_t*>(raw);
+    flags = reinterpret_cast<std::uint32_t*>(raw + data_bytes);
+    data_cap = cap_d;
+    flags_cap = cap_f;
     return true;
 }
 
@@ -1036,7 +1334,7 @@ bool T1::reserve(const Allocator& alloc, std::size_t n) noexcept
     if (need <= cblkdata_size) {
         return true;
     }
-    std::size_t size = cblkdata_size ? cblkdata_size : 4096;
+    std::size_t size = cblkdata_size ? cblkdata_size : 256;
     while (size < need) {
         size = size > SIZE_MAX / 2 ? need : size * 2;
     }
@@ -1055,10 +1353,7 @@ bool T1::reserve(const Allocator& alloc, std::size_t n) noexcept
 void T1::release(const Allocator& alloc) noexcept
 {
     if (data) {
-        alloc.release(data, kMaxData * sizeof(std::int32_t));
-    }
-    if (flags) {
-        alloc.release(flags, kMaxFlags * sizeof(std::uint32_t));
+        alloc.release(data, std::size_t(data_cap) * sizeof(std::int32_t) + std::size_t(flags_cap) * sizeof(std::uint32_t));
     }
     if (cblkdata) {
         alloc.release(cblkdata, cblkdata_size);
@@ -1067,11 +1362,14 @@ void T1::release(const Allocator& alloc) noexcept
     flags = nullptr;
     cblkdata = nullptr;
     cblkdata_size = 0;
+    data_cap = 0;
+    flags_cap = 0;
 }
 
 std::size_t T1::bytes() const noexcept
 {
-    return (data ? kMaxData * sizeof(std::int32_t) + kMaxFlags * sizeof(std::uint32_t) : 0) + cblkdata_size;
+    return (data ? std::size_t(data_cap) * sizeof(std::int32_t) + std::size_t(flags_cap) * sizeof(std::uint32_t) : 0) +
+           cblkdata_size;
 }
 
 bool t1_empty_cblk_ok(const T1Block& b, const Messages& msg) noexcept
@@ -1088,7 +1386,7 @@ bool t1_decode_cblk(T1& t1_ref, const T1Block& b, const Messages& msg) noexcept
     const OPJ_UINT32 orient = b.orient, roishift = b.roishift, cblksty = b.cblksty;
 
     mqc->lut_ctxno_zc_orient = kLutCtxnoZc + (orient << 9);
-    allocate_buffers(t1, b.w, b.h);
+    allocate_buffers(t1, b.w, b.h, (cblksty & J2K_CCP_CBLKSTY_LAZY) != 0);
 
     OPJ_INT32 bpno_plus_one = (OPJ_INT32)(roishift + b.numbps);
     if (!bitplanes_ok(b, msg)) {

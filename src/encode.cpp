@@ -59,7 +59,11 @@
 #include <cstring>
 #include <new>
 
-#if defined(__SSE__) || defined(_M_X64)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__SSE__)
 #include <xmmintrin.h>
 #endif
 
@@ -576,7 +580,26 @@ struct T1Jobs {
     std::uint32_t mct_numcomps;
     std::uint32_t first;
     std::uint8_t* ok;
+    bool all_passes;
 };
+
+#if defined(__AVX2__)
+inline void transpose_store_4x8_epi32(std::int32_t* dst, __m256i v0, __m256i v1, __m256i v2, __m256i v3) noexcept
+{
+    const __m256i t0 = _mm256_unpacklo_epi32(v0, v1);
+    const __m256i t1 = _mm256_unpackhi_epi32(v0, v1);
+    const __m256i t2 = _mm256_unpacklo_epi32(v2, v3);
+    const __m256i t3 = _mm256_unpackhi_epi32(v2, v3);
+    const __m256i u0 = _mm256_unpacklo_epi64(t0, t2);
+    const __m256i u1 = _mm256_unpackhi_epi64(t0, t2);
+    const __m256i u2 = _mm256_unpacklo_epi64(t1, t3);
+    const __m256i u3 = _mm256_unpackhi_epi64(t1, t3);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 0), _mm256_permute2x128_si256(u0, u1, 0x20));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 8), _mm256_permute2x128_si256(u2, u3, 0x20));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), _mm256_permute2x128_si256(u0, u1, 0x31));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 24), _mm256_permute2x128_si256(u2, u3, 0x31));
+}
+#endif
 
 // one code-block: its samples in the order of the coding passes, then its passes (opj_t1_cblk_encode_processor)
 void t1_job(void* ctx, std::uint32_t index) noexcept
@@ -613,12 +636,25 @@ void t1_job(void* ctx, std::uint32_t index) noexcept
         const std::uint32_t* tiledp_u =
             static_cast<const std::uint32_t*>(tilec.data) + std::size_t(y) * tile_w + static_cast<std::size_t>(x);
         for (row = 0; row < (cblk_h & ~3U); row += 4) {
-            for (i = 0; i < cblk_w; ++i) {
-                t1data[0] = static_cast<std::int32_t>(tiledp_u[(row + 0) * tile_w + i] << kFracBits);
-                t1data[1] = static_cast<std::int32_t>(tiledp_u[(row + 1) * tile_w + i] << kFracBits);
-                t1data[2] = static_cast<std::int32_t>(tiledp_u[(row + 2) * tile_w + i] << kFracBits);
-                t1data[3] = static_cast<std::int32_t>(tiledp_u[(row + 3) * tile_w + i] << kFracBits);
-                t1data += 4;
+            const std::uint32_t* r0 = tiledp_u + std::size_t(row + 0) * tile_w;
+            const std::uint32_t* r1 = tiledp_u + std::size_t(row + 1) * tile_w;
+            const std::uint32_t* r2 = tiledp_u + std::size_t(row + 2) * tile_w;
+            const std::uint32_t* r3 = tiledp_u + std::size_t(row + 3) * tile_w;
+            i = 0;
+#if defined(__AVX2__)
+            for (; i + 8 <= cblk_w; i += 8, t1data += 32) {
+                const __m256i v0 = _mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(r0 + i)), kFracBits);
+                const __m256i v1 = _mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(r1 + i)), kFracBits);
+                const __m256i v2 = _mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(r2 + i)), kFracBits);
+                const __m256i v3 = _mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(r3 + i)), kFracBits);
+                transpose_store_4x8_epi32(t1data, v0, v1, v2, v3);
+            }
+#endif
+            for (; i < cblk_w; ++i, t1data += 4) {
+                t1data[0] = static_cast<std::int32_t>(r0[i] << kFracBits);
+                t1data[1] = static_cast<std::int32_t>(r1[i] << kFracBits);
+                t1data[2] = static_cast<std::int32_t>(r2[i] << kFracBits);
+                t1data[3] = static_cast<std::int32_t>(r3[i] << kFracBits);
             }
         }
         if (row < cblk_h) {
@@ -632,14 +668,43 @@ void t1_job(void* ctx, std::uint32_t index) noexcept
     } else {
         const float* tiledp_f =
             static_cast<const float*>(tilec.data) + std::size_t(y) * tile_w + static_cast<std::size_t>(x);
+#if defined(__AVX2__)
+        const __m256 vstep256 = _mm256_set1_ps(band.stepsize);
+        const __m256 vscale256 = _mm256_set1_ps(static_cast<float>(1 << kFracBits));
+#endif
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128 vstep128 = _mm_set1_ps(band.stepsize);
+        const __m128 vscale128 = _mm_set1_ps(static_cast<float>(1 << kFracBits));
+#endif
         for (row = 0; row < (cblk_h & ~3U); row += 4) {
-            for (i = 0; i < cblk_w; ++i) {
-                t1data[0] = lrintf_even((tiledp_f[(row + 0) * tile_w + i] / band.stepsize) * (1 << kFracBits));
-                t1data[1] = lrintf_even((tiledp_f[(row + 1) * tile_w + i] / band.stepsize) * (1 << kFracBits));
-                t1data[2] = lrintf_even((tiledp_f[(row + 2) * tile_w + i] / band.stepsize) * (1 << kFracBits));
-                t1data[3] = lrintf_even((tiledp_f[(row + 3) * tile_w + i] / band.stepsize) * (1 << kFracBits));
-                t1data += 4;
+            const float* r0 = tiledp_f + std::size_t(row + 0) * tile_w;
+            const float* r1 = tiledp_f + std::size_t(row + 1) * tile_w;
+            const float* r2 = tiledp_f + std::size_t(row + 2) * tile_w;
+            const float* r3 = tiledp_f + std::size_t(row + 3) * tile_w;
+            i = 0;
+#if defined(__AVX2__)
+            for (; i + 8 <= cblk_w; i += 8, t1data += 32) {
+                const __m256i v0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_loadu_ps(r0 + i), vstep256), vscale256));
+                const __m256i v1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_loadu_ps(r1 + i), vstep256), vscale256));
+                const __m256i v2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_loadu_ps(r2 + i), vstep256), vscale256));
+                const __m256i v3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_div_ps(_mm256_loadu_ps(r3 + i), vstep256), vscale256));
+                transpose_store_4x8_epi32(t1data, v0, v1, v2, v3);
             }
+#endif
+#if defined(__SSE2__) || defined(_M_X64)
+            for (; i < cblk_w; ++i, t1data += 4) {
+                const __m128 v = _mm_setr_ps(r0[i], r1[i], r2[i], r3[i]);
+                const __m128i q = _mm_cvtps_epi32(_mm_mul_ps(_mm_div_ps(v, vstep128), vscale128));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(t1data), q);
+            }
+#else
+            for (; i < cblk_w; ++i, t1data += 4) {
+                t1data[0] = lrintf_even((r0[i] / band.stepsize) * (1 << kFracBits));
+                t1data[1] = lrintf_even((r1[i] / band.stepsize) * (1 << kFracBits));
+                t1data[2] = lrintf_even((r2[i] / band.stepsize) * (1 << kFracBits));
+                t1data[3] = lrintf_even((r3[i] / band.stepsize) * (1 << kFracBits));
+            }
+#endif
         }
         if (row < cblk_h) {
             for (i = 0; i < cblk_w; ++i) {
@@ -650,9 +715,13 @@ void t1_job(void* ctx, std::uint32_t index) noexcept
             }
         }
     }
-    j->ok[index] = enc_t1_encode(t1, cblk, band.bandno, job.compno, tilec.numres - 1 - job.resno,
-                                 p.reversible, static_cast<double>(band.stepsize), j->mct_norms,
-                                 j->mct_numcomps) ? 1 : 0;
+    if (j->all_passes) {
+        j->ok[index] = enc_t1_encode_all_passes(t1, cblk, band.bandno) ? 1 : 0;
+    } else {
+        j->ok[index] = enc_t1_encode(t1, cblk, band.bandno, job.compno, tilec.numres - 1 - job.resno,
+                                     p.reversible, static_cast<double>(band.stepsize), j->mct_norms,
+                                     j->mct_numcomps) ? 1 : 0;
+    }
 }
 
 // Everything of the tile but the stream: the colour and wavelet transforms, Tier-1, the rate
@@ -762,6 +831,13 @@ nj2k_status_t encode_tile(Encoder& e, std::uint32_t* total) noexcept
             jobs.mct_norms = p.reversible ? kEncMctNorms : kEncMctNormsReal;
         } else {
             jobs.mct_numcomps = p.numcomps;
+        }
+        jobs.all_passes = true;
+        for (std::uint32_t layno = 0; layno < p.numlayers; ++layno) {
+            if (p.rates[layno] > 0.0f) {
+                jobs.all_passes = false;
+                break;
+            }
         }
         std::uint32_t at = 0;
         for (std::uint32_t compno = 0; compno < p.numcomps; ++compno) {

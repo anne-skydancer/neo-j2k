@@ -135,17 +135,35 @@ inline constexpr MqContexts kMqContextsInit = mq_contexts_init();
     } while (shifts_ != 0); \
 }
 
+// RENORMD for a that has lost bit 15 (1 to 15 shifts): the shifts counted at once (mq_shifts) and taken as many at
+// a time as c has bits left, a byte read whenever none is left (a was already shifted by shifts_ by the caller):
+// the same byte reads at the same shifts as OpenJPEG's one-bit loop
+#define opj_mqc_renormd_c_macro(mqc, shifts_in, c, ct) \
+{ \
+    std::uint32_t shifts_ = (shifts_in); \
+    do { \
+        if (ct == 0) { \
+            opj_mqc_bytein_macro(mqc, c, ct); \
+        } \
+        const std::uint32_t k_ = shifts_ < ct ? shifts_ : ct; \
+        c <<= k_; \
+        ct -= k_; \
+        shifts_ -= k_; \
+    } while (shifts_ != 0); \
+}
+
 // RENORMD always run: a with bit 15 set shifts 0 and costs no branch; the shifts at once when c has the bits (almost
-// always: a byte comes in 0.07-0.11 times a decision), else the loop above
+// always: a byte comes in 0.07-0.11 times a decision), else the byte-in loop above (kept inline so every Tier-1 pass
+// stays a pure leaf function with all 15 GP registers available on Windows x64 MSVC).
 #define opj_mqc_renorm_always_macro(mqc, a, c, ct) \
 { \
     const std::uint32_t s0_ = nj2k::detail::mq_shifts(a); \
+    a <<= s0_; \
     if (s0_ <= ct) { \
-        a <<= s0_; \
         c <<= s0_; \
         ct -= s0_; \
     } else { \
-        opj_mqc_renormd_macro(mqc, a, c, ct); \
+        opj_mqc_renormd_c_macro(mqc, s0_, c, ct); \
     } \
 }
 

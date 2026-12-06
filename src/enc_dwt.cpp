@@ -66,7 +66,8 @@ constexpr float kDelta = 0.443506852f;
 constexpr float kK = 1.230174105f;
 constexpr float kInvK = static_cast<float>(1.0 / 1.230174105);
 
-constexpr std::uint32_t kLanes = 8;  // NB_ELTS_V8: the columns a vertical pass takes at once
+constexpr std::uint32_t kLanes53 = 8;   // NB_ELTS_V8: columns a 5/3 vertical pass takes at once
+constexpr std::uint32_t kLanes97 = 16;  // two 8-lane vectors side by side to hide 9/7 lifting latency
 
 // opj_dwt_norms: the norms of the 5-3 wavelets for different bands
 const double kNorms[4][10] = {{1.000, 1.500, 2.750, 5.375, 10.68, 21.34, 42.67, 85.33, 170.7, 341.3},
@@ -269,40 +270,121 @@ void lift97_fixed(float* w, std::uint32_t n, bool even) noexcept
     }
 }
 
+template <std::uint32_t stride, std::uint32_t nl>
+void lift53_fixed(std::int32_t* t, std::uint32_t n, bool even) noexcept
+{
+    const std::uint32_t sn = (n + (even ? 1 : 0)) >> 1;
+    const std::uint32_t dn = n - sn;
+    auto S = [&](std::uint32_t i) { return t + std::size_t(2 * i) * stride; };
+    auto D = [&](std::uint32_t i) { return t + std::size_t(1 + 2 * i) * stride; };
+    std::uint32_t i;
+    if (even) {
+        if (n > 1) {
+            for (i = 0; i + 1 < sn; i++) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    D(i)[c] -= (S(i)[c] + S(i + 1)[c]) >> 1;
+                }
+            }
+            if ((n % 2) == 0) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    D(i)[c] -= S(i)[c];
+                }
+            }
+            for (std::uint32_t c = 0; c < nl; c++) {
+                S(0)[c] += (D(0)[c] + D(0)[c] + 2) >> 2;
+            }
+            for (i = 1; i < dn; i++) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    S(i)[c] += (D(i - 1)[c] + D(i)[c] + 2) >> 2;
+                }
+            }
+            if ((n % 2) == 1) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    S(i)[c] += (D(i - 1)[c] + D(i - 1)[c] + 2) >> 2;
+                }
+            }
+        }
+    } else {
+        if (n == 1) {
+            for (std::uint32_t c = 0; c < nl; c++) {
+                S(0)[c] *= 2;
+            }
+        } else {
+            for (std::uint32_t c = 0; c < nl; c++) {
+                S(0)[c] -= D(0)[c];
+            }
+            for (i = 1; i < sn; i++) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    S(i)[c] -= (D(i)[c] + D(i - 1)[c]) >> 1;
+                }
+            }
+            if ((n % 2) == 1) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    S(i)[c] -= D(i - 1)[c];
+                }
+            }
+            for (i = 0; i + 1 < dn; i++) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    D(i)[c] += (S(i)[c] + S(i + 1)[c] + 2) >> 2;
+                }
+            }
+            if ((n % 2) == 0) {
+                for (std::uint32_t c = 0; c < nl; c++) {
+                    D(i)[c] += (S(i)[c] + S(i)[c] + 2) >> 2;
+                }
+            }
+        }
+    }
+}
+
 // The wavelet of one resolution step, 5-3 and 9-7 alike (the type decides the lifting).
 template <class T>
-void encode_level(T* data, std::uint32_t w, std::uint32_t rw, std::uint32_t rh, std::uint32_t rw1, std::uint32_t rh1,
-                  T* tmp) noexcept
+void encode_level(T* __restrict data, std::uint32_t w, std::uint32_t rw, std::uint32_t rh, std::uint32_t rw1,
+                  std::uint32_t rh1, T* __restrict tmp) noexcept
 {
     constexpr bool is_float = std::is_same_v<T, float>;
+    constexpr std::uint32_t lanes = is_float ? kLanes97 : kLanes53;
     // OpenJPEG's cas_row and cas_col are the parities of the resolution's x0 and y0: zero, since
     // the encoder takes an image and a tile at the origin
     const bool even = true;
 
-    // vertical pass, eight columns at a time
+    // vertical pass, `lanes` columns at a time
     {
         const std::uint32_t sn = rh1;
-        for (std::uint32_t j = 0; j < rw; j += kLanes) {
-            const std::uint32_t cols = rw - j < kLanes ? rw - j : kLanes;
+        for (std::uint32_t j = 0; j < rw; j += lanes) {
+            const std::uint32_t cols = rw - j < lanes ? rw - j : lanes;
             if (is_float && rh == 1) {
                 continue;
             }
-            for (std::uint32_t k = 0; k < rh; ++k) {
-                for (std::uint32_t c = 0; c < cols; ++c) {
-                    tmp[std::size_t(k) * kLanes + c] = data[std::size_t(k) * w + j + c];
+            if (cols == lanes) {
+                for (std::uint32_t k = 0; k < rh; ++k) {
+                    std::memcpy(tmp + std::size_t(k) * lanes, data + std::size_t(k) * w + j, lanes * sizeof(T));
                 }
-            }
-            if constexpr (is_float) {
-                if (cols == kLanes) lift97_fixed<kLanes, kLanes>(tmp, rh, even);
-                else lift97(tmp, rh, even, kLanes, cols);
+                if constexpr (is_float) {
+                    lift97_fixed<lanes, lanes>(tmp, rh, even);
+                } else {
+                    lift53_fixed<lanes, lanes>(tmp, rh, even);
+                }
+                for (std::uint32_t k = 0; k < rh; ++k) {
+                    const std::uint32_t src = k < sn ? (even ? 0 : 1) + 2 * k : (even ? 1 : 0) + 2 * (k - sn);
+                    std::memcpy(data + std::size_t(k) * w + j, tmp + std::size_t(src) * lanes, lanes * sizeof(T));
+                }
             } else {
-                lift53(tmp, rh, even, kLanes, cols);
-            }
-            // deinterleave: the low-pass lines first, then the high-pass ones
-            for (std::uint32_t k = 0; k < rh; ++k) {
-                const std::uint32_t src = k < sn ? (even ? 0 : 1) + 2 * k : (even ? 1 : 0) + 2 * (k - sn);
-                for (std::uint32_t c = 0; c < cols; ++c) {
-                    data[std::size_t(k) * w + j + c] = tmp[std::size_t(src) * kLanes + c];
+                for (std::uint32_t k = 0; k < rh; ++k) {
+                    for (std::uint32_t c = 0; c < cols; ++c) {
+                        tmp[std::size_t(k) * lanes + c] = data[std::size_t(k) * w + j + c];
+                    }
+                }
+                if constexpr (is_float) {
+                    lift97(tmp, rh, even, lanes, cols);
+                } else {
+                    lift53(tmp, rh, even, lanes, cols);
+                }
+                for (std::uint32_t k = 0; k < rh; ++k) {
+                    const std::uint32_t src = k < sn ? (even ? 0 : 1) + 2 * k : (even ? 1 : 0) + 2 * (k - sn);
+                    for (std::uint32_t c = 0; c < cols; ++c) {
+                        data[std::size_t(k) * w + j + c] = tmp[std::size_t(src) * lanes + c];
+                    }
                 }
             }
         }
@@ -326,11 +408,17 @@ void encode_level(T* data, std::uint32_t w, std::uint32_t rw, std::uint32_t rh, 
         if constexpr (is_float) {
             lift97_fixed<1, 1>(tmp, rw, even);
         } else {
-            lift53(tmp, rw, even, 1, 1);
+            lift53_fixed<1, 1>(tmp, rw, even);
         }
-        for (std::uint32_t k = 0; k < rw; ++k) {
-            const std::uint32_t src = k < sn ? (even ? 0 : 1) + 2 * k : (even ? 1 : 0) + 2 * (k - sn);
-            row[k] = tmp[src];
+        for (std::uint32_t k = 0; k + 1 < sn; ++k) {
+            row[k] = tmp[2 * k];
+            row[sn + k] = tmp[2 * k + 1];
+        }
+        if (sn > 0) {
+            row[sn - 1] = tmp[2 * (sn - 1)];
+            if (rw == 2 * sn) {
+                row[2 * sn - 1] = tmp[2 * sn - 1];
+            }
         }
     }
 }
@@ -395,7 +483,7 @@ std::size_t enc_dwt_scratch_bytes(const ResRect* res, std::uint32_t numres) noex
         mr = mr < w ? w : mr;
         mr = mr < h ? h : mr;
     }
-    return std::size_t(mr) * kLanes * sizeof(std::int32_t);
+    return std::size_t(mr) * kLanes97 * sizeof(std::int32_t);
 }
 
 void enc_dwt_53(std::int32_t* data, std::uint32_t w, const ResRect* res, std::uint32_t numres, void* scratch) noexcept
@@ -433,7 +521,8 @@ void enc_calc_stepsizes(std::uint32_t numres, std::uint32_t prec, bool reversibl
     }
 }
 
-void enc_rct(std::int32_t* c0, std::int32_t* c1, std::int32_t* c2, std::size_t n) noexcept
+void enc_rct(std::int32_t* __restrict c0, std::int32_t* __restrict c1, std::int32_t* __restrict c2,
+             std::size_t n) noexcept
 {
     for (std::size_t i = 0; i < n; ++i) {
         std::int32_t r = c0[i];
@@ -448,7 +537,7 @@ void enc_rct(std::int32_t* c0, std::int32_t* c1, std::int32_t* c2, std::size_t n
     }
 }
 
-void enc_ict(float* c0, float* c1, float* c2, std::size_t n) noexcept
+void enc_ict(float* __restrict c0, float* __restrict c1, float* __restrict c2, std::size_t n) noexcept
 {
     for (std::size_t i = 0; i < n; ++i) {
         float r = c0[i];

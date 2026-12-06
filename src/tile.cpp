@@ -408,13 +408,40 @@ std::uint64_t Tile::largest_component_samples() const noexcept
 
 std::size_t Tile::largest_cblk_bytes() const noexcept
 {
+    std::uint32_t max_data = 0, max_flags = 0;
     std::size_t most = 0;
+    t1_needs(max_data, max_flags, most);
+    return most;
+}
+
+void Tile::t1_needs(std::uint32_t& max_data, std::uint32_t& max_flags, std::size_t& max_bytes,
+                    bool count_bytes) const noexcept
+{
+    max_data = 0;
+    max_flags = 0;
+    max_bytes = 0;
     for (std::uint32_t c = 0; c < numcomps; ++c) {
+        if (in->selected && !in->selected[c]) {
+            continue;
+        }
         const TileComp& tc = comps[c];
         for (std::uint32_t r = 0; r < tc.minimum_num_resolutions; ++r) {
             const Resolution& res = tc.res[r];
+            const std::uint32_t cbw = 1U << res.cblkw_expn;
+            const std::uint32_t cbh = 1U << res.cblkh_expn;
             for (std::uint32_t b = 0; b < res.numbands; ++b) {
                 const Band& band = res.bands[b];
+                const std::uint32_t bw_lim = band.x1 > band.x0 ? static_cast<std::uint32_t>(band.x1 - band.x0) : 0U;
+                const std::uint32_t bh_lim = band.y1 > band.y0 ? static_cast<std::uint32_t>(band.y1 - band.y0) : 0U;
+                const std::uint32_t ub_w = cbw < bw_lim ? cbw : bw_lim;
+                const std::uint32_t ub_h = cbh < bh_lim ? cbh : bh_lim;
+                const std::uint32_t d_need = ub_w * ub_h;
+                const std::uint32_t f_need = (ub_w + 2U) * ((ub_h + 3U) / 4U + 2U);
+                max_data = d_need > max_data ? d_need : max_data;
+                max_flags = f_need > max_flags ? f_need : max_flags;
+                if (!count_bytes) {
+                    continue;
+                }
                 const std::uint32_t np = res.pw * res.ph;
                 for (std::uint32_t pn = 0; band.precincts && pn < np; ++pn) {
                     const Precinct& prc = band.precincts[pn];
@@ -425,13 +452,12 @@ std::size_t Tile::largest_cblk_bytes() const noexcept
                         for (std::uint32_t i = 0; i < cb.nchunks; ++i) {
                             total += cb.chunks[i].len;
                         }
-                        most = total > most ? total : most;
+                        max_bytes = total > max_bytes ? total : max_bytes;
                     }
                 }
             }
         }
     }
-    return most;
 }
 
 namespace {
