@@ -194,8 +194,10 @@ public:
     // Tier-1's runs for at most max_runs parts (tj.runs, bounds, run_bytes, refused), from the
     // packet headers alone; cost has room for cblk_costs_bytes().
     void plan_t1(TileJobs& tj, std::uint32_t max_runs, void* cost) noexcept;
-    // The largest code-block data of the tile, for t1.reserve().
+    // The largest code-block data of the tile, for t1.reserve(), and the tile's Tier-1 bounds.
     std::size_t largest_cblk_bytes() const noexcept;
+    void t1_needs(std::uint32_t& max_data, std::uint32_t& max_flags, std::size_t& max_bytes,
+                  bool count_bytes = true) const noexcept;
 
     std::int32_t x0, y0, x1, y1;
     std::uint32_t numcomps = 0;

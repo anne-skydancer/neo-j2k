@@ -1440,9 +1440,16 @@ struct Walk {
         } else if (st == NJ2K_OK) {
             // Tier-2 takes disjoint contributions from these tile bytes. No one
             // code-block can exceed the entire input: retained capacity for it
-            // proves that the sizing walk and reserve call cannot grow anything.
-            if (!d.t1.ready(d.allocator) ||
-                (!d.t1.holds(in.size) && !d.t1.reserve(d.allocator, t.largest_cblk_bytes())) ||
+            // proves that the chunk-sizing walk and reserve call cannot grow anything.
+            const bool need_dims = d.t1.data_cap < T1::kMaxData || d.t1.flags_cap < T1::kMaxFlags;
+            const bool need_bytes = !d.t1.holds(in.size);
+            std::uint32_t max_data = 0, max_flags = 0;
+            std::size_t max_cblk = 0;
+            if (need_dims || need_bytes) {
+                t.t1_needs(max_data, max_flags, max_cblk, need_bytes);
+            }
+            if ((need_dims && !d.t1.ready_for(d.allocator, max_data, max_flags)) ||
+                (need_bytes && !d.t1.reserve(d.allocator, max_cblk)) ||
                 !d.dwt.ensure(d.allocator, t.dwt_scratch_bytes_needed())) {
                 st = nomem();
             }

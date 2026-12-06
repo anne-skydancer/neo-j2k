@@ -143,6 +143,9 @@ std::int32_t* enc_t1_data(EncT1* t1) noexcept;
 bool enc_t1_encode(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t compno,
                    std::uint32_t level, bool reversible, double stepsize, const double* mct_norms,
                    std::uint32_t mct_numcomps) noexcept;
+// Fast path when every quality layer keeps every pass (rates <= 0): skips per-sample distortion
+// table lookups and per-pass MSE weighting while producing identical pass rates, lengths and bytes.
+bool enc_t1_encode_all_passes(EncT1* t1, EncCblk& cblk, std::uint32_t orient) noexcept;
 // Keep the encoded passes and bytes in the tile arena. Kept separate from encode so independent
 // code-blocks can run concurrently without making the host allocator part of the threading contract;
 // the caller commits them in codestream order once the jobs have joined.

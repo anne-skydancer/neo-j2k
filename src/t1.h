@@ -140,6 +140,7 @@ struct alignas(64) T1 {
     std::uint32_t w = 0, h = 0;
     std::uint8_t* cblkdata = nullptr;  // the code-block's bytes and 2 bytes of padding
     std::size_t cblkdata_size = 0;
+    std::uint32_t data_cap = 0, flags_cap = 0;
 
     static constexpr std::size_t kMaxData = 4096;   // samples of the largest code-block
     static constexpr std::size_t kMaxFlags = 3078;  // (1024 + 2) x (4 / 4 + 2), the largest flag area
@@ -150,8 +151,12 @@ struct alignas(64) T1 {
         return cblkdata_size >= kPadding && n <= cblkdata_size - kPadding;
     }
 
-    // The fixed buffers (data, flags), once; false when the allocator refuses.
-    bool ready(const Allocator& alloc) noexcept;
+    // The fixed buffers (data, flags), once or grown to fit the tile's largest block; false when the allocator refuses.
+    bool ready(const Allocator& alloc) noexcept
+    {
+        return ready_for(alloc, static_cast<std::uint32_t>(kMaxData), static_cast<std::uint32_t>(kMaxFlags));
+    }
+    bool ready_for(const Allocator& alloc, std::uint32_t need_data, std::uint32_t need_flags) noexcept;
     // Room for a code-block of n bytes; false when the allocator refuses.
     bool reserve(const Allocator& alloc, std::size_t n) noexcept;
     void release(const Allocator& alloc) noexcept;
@@ -159,6 +164,9 @@ struct alignas(64) T1 {
 };
 #if defined(_MSC_VER)
 #pragma warning(pop)
+#endif
+#if SIZE_MAX == UINT64_MAX
+static_assert(sizeof(T1) == 192 && alignof(T1) == 64, "T1 keeps its 192-byte cache-line layout");
 #endif
 
 // Decodes the code-block into t1.data (row-major, t1.w x t1.h), as opj_t1_decode_cblk; false when

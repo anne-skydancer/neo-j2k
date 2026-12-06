@@ -124,9 +124,9 @@ namespace {
 
 #define T1_FLAGS(x, y) (t1->flags[x + 1 + ((y / 4) + 1) * (t1->w + 2)])
 
-inline std::uint8_t getctxno_zc(const MqEnc* mqc, OPJ_UINT32 f) noexcept
+inline std::uint8_t getctxno_zc(const std::uint8_t* zc, OPJ_UINT32 f) noexcept
 {
-    return mqc->lut_ctxno_zc_orient[(f & T1_SIGMA_NEIGHBOURS)];
+    return zc[(f & T1_SIGMA_NEIGHBOURS)];
 }
 
 NJ2K_FORCE_INLINE OPJ_UINT32 getctxtno_sc_or_spb_index(OPJ_UINT32 fX, OPJ_UINT32 pfX, OPJ_UINT32 nfX,
@@ -153,14 +153,15 @@ inline std::int16_t getnmsedec_sig(OPJ_UINT32 x, OPJ_UINT32 bitpos) noexcept
     return kNmsedecSig0[x & ((1 << T1_NMSEDEC_BITS) - 1)];
 }
 
-// opj_t1_update_flags with vsc = 0
-NJ2K_FORCE_INLINE void update_flags(opj_flag_t* flagsp, OPJ_UINT32 ci, OPJ_UINT32 s, OPJ_UINT32 stride) noexcept
+// opj_t1_update_flags with vsc = 0, accumulating the column's own word in `flags`
+NJ2K_FORCE_INLINE void update_flags_col(opj_flag_t& flags, opj_flag_t* flagsp, OPJ_UINT32 ci, OPJ_UINT32 s,
+                                        OPJ_UINT32 stride) noexcept
 {
     /* east */
     flagsp[-1] |= T1_SIGMA_5 << (3U * ci);
 
     /* mark target as significant */
-    *flagsp |= ((s << T1_CHI_1_I) | T1_SIGMA_4) << (3U * ci);
+    flags |= ((s << T1_CHI_1_I) | T1_SIGMA_4) << (3U * ci);
 
     /* west */
     flagsp[1] |= T1_SIGMA_3 << (3U * ci);
@@ -182,67 +183,83 @@ NJ2K_FORCE_INLINE void update_flags(opj_flag_t* flagsp, OPJ_UINT32 ci, OPJ_UINT3
     }
 }
 
-NJ2K_FORCE_INLINE void enc_sigpass_step(EncT1* t1, opj_flag_t* flagsp, const OPJ_INT32* datap, OPJ_INT32 bpno,
-                                        OPJ_INT32 one, OPJ_INT32* nmsedec, OPJ_UINT32 ci) noexcept
+template <bool kDist>
+NJ2K_FORCE_INLINE void enc_sigpass_step(MqEncRun& mq, const std::uint8_t* zc, opj_flag_t& flags, opj_flag_t* flagsp,
+                                        const OPJ_INT32* datap, OPJ_INT32 bpno, OPJ_INT32 one, OPJ_INT32& nm,
+                                        OPJ_UINT32 ci, OPJ_UINT32 stride) noexcept
 {
-    MqEnc* mqc = &t1->mqc;
-    OPJ_UINT32 v;
-    OPJ_UINT32 const flags = *flagsp;
     if ((flags & ((T1_SIGMA_THIS | T1_PI_THIS) << (ci * 3U))) == 0U &&
         (flags & (T1_SIGMA_NEIGHBOURS << (ci * 3U))) != 0U) {
-        OPJ_UINT32 ctxt1 = getctxno_zc(mqc, flags >> (ci * 3U));
-        v = (smr_abs(*datap) & static_cast<OPJ_UINT32>(one)) ? 1 : 0;
-        mqc->setcurctx(ctxt1);
-        mqc->encode(v);
+        const OPJ_UINT32 ctxt1 = getctxno_zc(zc, flags >> (ci * 3U));
+        const OPJ_UINT32 abs_val = smr_abs(*datap);
+        OPJ_UINT32 v = (abs_val & static_cast<OPJ_UINT32>(one)) ? 1U : 0U;
+        mq.encode(ctxt1, v);
         if (v) {
-            OPJ_UINT32 lu = getctxtno_sc_or_spb_index(*flagsp, flagsp[-1], flagsp[1], ci);
-            OPJ_UINT32 ctxt2 = kLutCtxnoSc[lu];
+            const OPJ_UINT32 lu = getctxtno_sc_or_spb_index(flags, flagsp[-1], flagsp[1], ci);
+            const OPJ_UINT32 ctxt2 = kLutCtxnoSc[lu];
             v = smr_sign(*datap);
-            *nmsedec += getnmsedec_sig(smr_abs(*datap), static_cast<OPJ_UINT32>(bpno));
-            mqc->setcurctx(ctxt2);
-            OPJ_UINT32 spb = kLutSpb[lu];
-            mqc->encode(v ^ spb);
-            update_flags(flagsp, ci, v, t1->w + 2);
+            if constexpr (kDist) {
+                nm += getnmsedec_sig(abs_val, static_cast<OPJ_UINT32>(bpno));
+            }
+            const OPJ_UINT32 spb = kLutSpb[lu];
+            mq.encode(ctxt2, v ^ spb);
+            update_flags_col(flags, flagsp, ci, v, stride);
         }
-        *flagsp |= T1_PI_THIS << (ci * 3U);
+        flags |= T1_PI_THIS << (ci * 3U);
     }
 }
 
+template <bool kDist, OPJ_UINT32 kSide>
 void enc_sigpass(EncT1* t1, OPJ_INT32 bpno, OPJ_INT32* nmsedec) noexcept
 {
     OPJ_UINT32 i, k;
     OPJ_INT32 const one = 1 << (bpno + T1_NMSEDEC_FRACBITS);
-    opj_flag_t* f = &T1_FLAGS(0, 0);
-    OPJ_UINT32 const extra = 2;
+    const OPJ_UINT32 w = kSide ? kSide : t1->w;
+    const OPJ_UINT32 h = kSide ? kSide : t1->h;
+    const OPJ_UINT32 stride = w + 2U;
+    opj_flag_t* f = &t1->flags[stride + 1U];
+    OPJ_UINT32 const extra = 2U;
     const OPJ_INT32* datap = t1->data;
+    const std::uint8_t* const zc = t1->mqc.lut_ctxno_zc_orient;
+    MqEncRun mq(t1->mqc);
+    OPJ_INT32 nm = 0;
 
-    *nmsedec = 0;
-    for (k = 0; k < (t1->h & ~3U); k += 4, f += extra) {
-        const OPJ_UINT32 w = t1->w;
+    for (k = 0; k < (h & ~3U); k += 4, f += extra) {
         for (i = 0; i < w; ++i, ++f, datap += 4) {
-            if (*f == 0U) {
+            opj_flag_t flags = *f;
+            if (flags == 0U) {
                 /* Nothing to do for any of the 4 data points */
                 continue;
             }
-            enc_sigpass_step(t1, f, &datap[0], bpno, one, nmsedec, 0);
-            enc_sigpass_step(t1, f, &datap[1], bpno, one, nmsedec, 1);
-            enc_sigpass_step(t1, f, &datap[2], bpno, one, nmsedec, 2);
-            enc_sigpass_step(t1, f, &datap[3], bpno, one, nmsedec, 3);
+            enc_sigpass_step<kDist>(mq, zc, flags, f, &datap[0], bpno, one, nm, 0, stride);
+            enc_sigpass_step<kDist>(mq, zc, flags, f, &datap[1], bpno, one, nm, 1, stride);
+            enc_sigpass_step<kDist>(mq, zc, flags, f, &datap[2], bpno, one, nm, 2, stride);
+            enc_sigpass_step<kDist>(mq, zc, flags, f, &datap[3], bpno, one, nm, 3, stride);
+            *f = flags;
         }
     }
 
-    if (k < t1->h) {
-        OPJ_UINT32 j;
-        for (i = 0; i < t1->w; ++i, ++f) {
-            if (*f == 0U) {
-                /* Nothing to do for any of the 4 data points */
-                datap += (t1->h - k);
-                continue;
-            }
-            for (j = k; j < t1->h; ++j, ++datap) {
-                enc_sigpass_step(t1, f, &datap[0], bpno, one, nmsedec, j - k);
+    if constexpr (kSide == 0U) {
+        if (k < h) {
+            const OPJ_UINT32 rem = h - k;
+            for (i = 0; i < w; ++i, ++f) {
+                opj_flag_t flags = *f;
+                if ((flags & 0x3FFFFU) == 0U) {
+                    /* Nothing to do for any of the data points */
+                    datap += rem;
+                    continue;
+                }
+                for (OPJ_UINT32 j = 0; j < rem; ++j, ++datap) {
+                    enc_sigpass_step<kDist>(mq, zc, flags, f, &datap[0], bpno, one, nm, j, stride);
+                }
+                *f = flags;
             }
         }
+    }
+
+    mq.finish(t1->mqc);
+    if constexpr (kDist) {
+        *nmsedec = nm;
     }
 }
 
@@ -264,6 +281,7 @@ NJ2K_FORCE_INLINE OPJ_UINT32 mag_pair(OPJ_UINT32 f) noexcept
 // One row (ci) of a column of the refinement pass: its (context, bit) pair is stored whatever the row (the byte at
 // list[n] is rewritten by the next pair when the row is not refined), and n advances by 1 when the bit of the
 // column's mask m says it is refined. nmsedec is added masked. ci is a constant in the full stripes' unrolled calls.
+template <bool kDist>
 NJ2K_FORCE_INLINE void enc_refpass_row(std::uint8_t* __restrict list, OPJ_UINT32& n, OPJ_UINT32 f, OPJ_UINT32 m,
                                        const OPJ_INT32* datap, OPJ_UINT32 ci, OPJ_UINT32 one,
                                        const std::int16_t* nt, OPJ_UINT32 nsh, OPJ_INT32& nm) noexcept
@@ -273,21 +291,25 @@ NJ2K_FORCE_INLINE void enc_refpass_row(std::uint8_t* __restrict list, OPJ_UINT32
     const OPJ_UINT32 v = (x & one) ? 1U : 0U;
     list[n] = static_cast<std::uint8_t>(mag_pair(f >> (3U * ci)) | v);
     n += e;
-    nm += static_cast<OPJ_INT32>(nt[(x >> nsh) & ((1U << T1_NMSEDEC_BITS) - 1U)]) &
-          static_cast<OPJ_INT32>(0U - e);
+    if constexpr (kDist) {
+        nm += static_cast<OPJ_INT32>(nt[(x >> nsh) & ((1U << T1_NMSEDEC_BITS) - 1U)]) &
+              static_cast<OPJ_INT32>(0U - e);
+    }
 }
 
 // The refinement pass changes no significance or visited bit, so the samples it codes, their order and their
 // contexts are fixed by the flags at its start: one scan lists the (context, bit) pairs of every stripe, the full
 // ones unrolled and the partial last one by rows (t1->reflist, one byte a sample at most), and one loop codes the list.
+template <bool kDist, OPJ_UINT32 kSide>
 void enc_refpass(EncT1* t1, OPJ_INT32 bpno, OPJ_INT32* nmsedec) noexcept
 {
     OPJ_UINT32 i, k;
-    const OPJ_UINT32 w = t1->w, h = t1->h;
+    const OPJ_UINT32 w = kSide ? kSide : t1->w;
+    const OPJ_UINT32 h = kSide ? kSide : t1->h;
     const OPJ_UINT32 one = 1U << (bpno + T1_NMSEDEC_FRACBITS);
-    const std::int16_t* const nt = bpno > 0 ? kNmsedecRef : kNmsedecRef0;
+    const std::int16_t* const nt = kDist ? (bpno > 0 ? kNmsedecRef : kNmsedecRef0) : nullptr;
     const OPJ_UINT32 nsh = bpno > 0 ? static_cast<OPJ_UINT32>(bpno) : 0U;
-    opj_flag_t* f = &T1_FLAGS(0, 0);
+    opj_flag_t* f = &t1->flags[(w + 2U) + 1U];
     const OPJ_UINT32 extra = 2U;
     const OPJ_INT32* datap = t1->data;
     std::uint8_t* __restrict const list = t1->reflist;
@@ -302,157 +324,157 @@ void enc_refpass(EncT1* t1, OPJ_INT32 bpno, OPJ_INT32* nmsedec) noexcept
             if (m == 0U) {
                 continue;
             }
-            enc_refpass_row(list, n, flags, m, datap, 0, one, nt, nsh, nm);
-            enc_refpass_row(list, n, flags, m, datap, 1, one, nt, nsh, nm);
-            enc_refpass_row(list, n, flags, m, datap, 2, one, nt, nsh, nm);
-            enc_refpass_row(list, n, flags, m, datap, 3, one, nt, nsh, nm);
+            enc_refpass_row<kDist>(list, n, flags, m, datap, 0, one, nt, nsh, nm);
+            enc_refpass_row<kDist>(list, n, flags, m, datap, 1, one, nt, nsh, nm);
+            enc_refpass_row<kDist>(list, n, flags, m, datap, 2, one, nt, nsh, nm);
+            enc_refpass_row<kDist>(list, n, flags, m, datap, 3, one, nt, nsh, nm);
             *f = flags | (m << 16);
         }
     }
-    if (k < h) {
-        const OPJ_UINT32 remaining_lines = h - k;
-        for (i = 0; i < w; ++i, ++f, datap += remaining_lines) {
-            const OPJ_UINT32 flags = *f;
-            const OPJ_UINT32 m = flags & ~(flags >> 17) & 0x2490U;
-            if (m == 0U) {
-                continue;
+    if constexpr (kSide == 0U) {
+        if (k < h) {
+            const OPJ_UINT32 remaining_lines = h - k;
+            for (i = 0; i < w; ++i, ++f, datap += remaining_lines) {
+                const OPJ_UINT32 flags = *f;
+                const OPJ_UINT32 m = flags & ~(flags >> 17) & 0x2490U;
+                if (m == 0U) {
+                    continue;
+                }
+                for (OPJ_UINT32 j = 0; j < remaining_lines; j++) {
+                    enc_refpass_row<kDist>(list, n, flags, m, datap, j, one, nt, nsh, nm);
+                }
+                *f = flags | (m << 16);
             }
-            for (OPJ_UINT32 j = 0; j < remaining_lines; j++) {
-                enc_refpass_row(list, n, flags, m, datap, j, one, nt, nsh, nm);
-            }
-            *f = flags | (m << 16);
         }
     }
 
-    MqEnc* mqc = &t1->mqc;
-    for (OPJ_UINT32 j = 0; j < n; ++j) {
-        const OPJ_UINT32 p = list[j];
-        mqc->setcurctx(p >> 1);
-        mqc->encode(p & 1U);
+    if (n != 0) {
+        MqEncRun mq(t1->mqc);
+        for (OPJ_UINT32 j = 0; j < n; ++j) {
+            const OPJ_UINT32 p = list[j];
+            mq.encode(p >> 1, p & 1U);
+        }
+        mq.finish(t1->mqc);
     }
-    *nmsedec = nm;
+    if constexpr (kDist) {
+        *nmsedec = nm;
+    }
 }
 
 // opj_t1_enc_clnpass_step_macro with the viewer's modes (no vertically causal contexts)
-NJ2K_FORCE_INLINE void enc_clnpass_step(EncT1* t1, opj_flag_t* flagspIn, const OPJ_INT32* datapIn,
-                                        OPJ_INT32 bpno, OPJ_INT32 one, OPJ_INT32* nmsedec, OPJ_UINT32 agg,
-                                        OPJ_UINT32 runlen, OPJ_UINT32 lim) noexcept
+template <bool kDist>
+NJ2K_FORCE_INLINE void enc_clnpass_step(MqEncRun& mq, const std::uint8_t* zc, opj_flag_t& flags, opj_flag_t* flagsp,
+                                        const OPJ_INT32* l_datap, OPJ_INT32 bpno, OPJ_INT32 one, OPJ_INT32& nm,
+                                        OPJ_UINT32 agg, OPJ_UINT32 runlen, OPJ_UINT32 lim, OPJ_UINT32 stride) noexcept
 {
-    MqEnc* mqc = &t1->mqc;
-    OPJ_UINT32 v;
-    OPJ_UINT32 ci;
-    opj_flag_t* const flagsp = flagspIn;
-    const OPJ_INT32* l_datap = datapIn;
-    // (OpenJPEG's shortcut for a column whose rows are all significant and visited is gone: the step runs only
-    // from a run-mode column, whose flag word was 0, and for the partial stripe, which has no row 3 and so never
-    // all four sigma bits)
-    for (ci = runlen; ci < lim; ++ci) {
+    for (OPJ_UINT32 ci = runlen; ci < lim; ++ci, ++l_datap) {
         bool goto_PARTIAL = false;
         if ((agg != 0) && (ci == runlen)) {
             goto_PARTIAL = true;
-        } else if (!(*flagsp & ((T1_SIGMA_THIS | T1_PI_THIS) << (ci * 3U)))) {
-            OPJ_UINT32 ctxt1 = getctxno_zc(mqc, *flagsp >> (ci * 3U));
-            mqc->setcurctx(ctxt1);
-            v = (smr_abs(*l_datap) & static_cast<OPJ_UINT32>(one)) ? 1 : 0;
-            mqc->encode(v);
+        } else if (!(flags & ((T1_SIGMA_THIS | T1_PI_THIS) << (ci * 3U)))) {
+            const OPJ_UINT32 ctxt1 = getctxno_zc(zc, flags >> (ci * 3U));
+            const OPJ_UINT32 v = (smr_abs(*l_datap) & static_cast<OPJ_UINT32>(one)) ? 1U : 0U;
+            mq.encode(ctxt1, v);
             if (v) {
                 goto_PARTIAL = true;
             }
         }
         if (goto_PARTIAL) {
-            OPJ_UINT32 ctxt2, spb;
-            OPJ_UINT32 lu = getctxtno_sc_or_spb_index(*flagsp, flagsp[-1], flagsp[1], ci);
-            *nmsedec += getnmsedec_sig(smr_abs(*l_datap), static_cast<OPJ_UINT32>(bpno));
-            ctxt2 = kLutCtxnoSc[lu];
-            mqc->setcurctx(ctxt2);
-
-            v = smr_sign(*l_datap);
-            spb = kLutSpb[lu];
-            mqc->encode(v ^ spb);
-            update_flags(flagsp, ci, v, t1->w + 2U);
+            const OPJ_UINT32 lu = getctxtno_sc_or_spb_index(flags, flagsp[-1], flagsp[1], ci);
+            if constexpr (kDist) {
+                nm += getnmsedec_sig(smr_abs(*l_datap), static_cast<OPJ_UINT32>(bpno));
+            }
+            const OPJ_UINT32 ctxt2 = kLutCtxnoSc[lu];
+            const OPJ_UINT32 v = smr_sign(*l_datap);
+            const OPJ_UINT32 spb = kLutSpb[lu];
+            mq.encode(ctxt2, v ^ spb);
+            update_flags_col(flags, flagsp, ci, v, stride);
         }
-        *flagsp &= ~(T1_PI_THIS << (3U * ci));
-        l_datap++;
+        flags &= ~(T1_PI_THIS << (3U * ci));
     }
 }
 
 // one row of a column of the cleanup pass outside run mode: coded when its bit is in the column's candidate mask
-template <OPJ_UINT32 ci>
-NJ2K_FORCE_INLINE void enc_clnpass_row(EncT1* t1, opj_flag_t* f, const OPJ_INT32* datap, OPJ_UINT32 cand,
-                                       OPJ_INT32 one, OPJ_INT32* nmsedec, OPJ_INT32 bpno) noexcept
+template <bool kDist, OPJ_UINT32 ci>
+NJ2K_FORCE_INLINE void enc_clnpass_row(MqEncRun& mq, const std::uint8_t* zc, opj_flag_t& flags, opj_flag_t* f,
+                                       const OPJ_INT32* datap, OPJ_UINT32 cand, OPJ_INT32 one, OPJ_INT32& nm,
+                                       OPJ_INT32 bpno, OPJ_UINT32 stride) noexcept
 {
     if ((cand >> (3U * ci)) & 1U) {
-        MqEnc* mqc = &t1->mqc;
-        mqc->setcurctx(getctxno_zc(mqc, *f >> (3U * ci)));
-        OPJ_UINT32 v = (smr_abs(datap[ci]) & static_cast<OPJ_UINT32>(one)) ? 1 : 0;
-        mqc->encode(v);
+        const OPJ_UINT32 abs_val = smr_abs(datap[ci]);
+        OPJ_UINT32 v = (abs_val & static_cast<OPJ_UINT32>(one)) ? 1U : 0U;
+        mq.encode(getctxno_zc(zc, flags >> (3U * ci)), v);
         if (v) {
-            const OPJ_UINT32 lu = getctxtno_sc_or_spb_index(*f, f[-1], f[1], ci);
+            const OPJ_UINT32 lu = getctxtno_sc_or_spb_index(flags, f[-1], f[1], ci);
             v = smr_sign(datap[ci]);
-            *nmsedec += getnmsedec_sig(smr_abs(datap[ci]), static_cast<OPJ_UINT32>(bpno));
-            mqc->setcurctx(kLutCtxnoSc[lu]);
-            mqc->encode(v ^ kLutSpb[lu]);
-            update_flags(f, ci, v, t1->w + 2U);
+            if constexpr (kDist) {
+                nm += getnmsedec_sig(abs_val, static_cast<OPJ_UINT32>(bpno));
+            }
+            mq.encode(kLutCtxnoSc[lu], v ^ kLutSpb[lu]);
+            update_flags_col(flags, f, ci, v, stride);
         }
     }
 }
 
+template <bool kDist, OPJ_UINT32 kSide>
 void enc_clnpass(EncT1* t1, OPJ_INT32 bpno, OPJ_INT32* nmsedec) noexcept
 {
     OPJ_UINT32 i, k;
     const OPJ_INT32 one = 1 << (bpno + T1_NMSEDEC_FRACBITS);
-    MqEnc* mqc = &t1->mqc;
+    const OPJ_UINT32 w = kSide ? kSide : t1->w;
+    const OPJ_UINT32 h = kSide ? kSide : t1->h;
+    const OPJ_UINT32 stride = w + 2U;
     const OPJ_INT32* datap = t1->data;
-    opj_flag_t* f = &T1_FLAGS(0, 0);
+    opj_flag_t* f = &t1->flags[stride + 1U];
     const OPJ_UINT32 extra = 2U;
+    const std::uint8_t* const zc = t1->mqc.lut_ctxno_zc_orient;
+    MqEncRun mq(t1->mqc);
+    OPJ_INT32 nm = 0;
 
-    *nmsedec = 0;
-    for (k = 0; k < (t1->h & ~3U); k += 4, f += extra) {
-        for (i = 0; i < t1->w; ++i, f++) {
-            OPJ_UINT32 agg, runlen;
-            agg = !*f;
-            if (agg) {
+    for (k = 0; k < (h & ~3U); k += 4, f += extra) {
+        for (i = 0; i < w; ++i, f++) {
+            opj_flag_t flags = *f;
+            if (flags == 0U) {
+                OPJ_UINT32 runlen;
                 for (runlen = 0; runlen < 4; ++runlen, ++datap) {
                     if (smr_abs(*datap) & static_cast<OPJ_UINT32>(one)) {
                         break;
                     }
                 }
-                mqc->setcurctx(T1_CTXNO_AGG);
-                mqc->encode(runlen != 4);
+                mq.encode(T1_CTXNO_AGG, runlen != 4);
                 if (runlen == 4) {
                     continue;
                 }
-                mqc->setcurctx(T1_CTXNO_UNI);
-                mqc->encode(runlen >> 1);
-                mqc->encode(runlen & 1);
+                mq.encode(T1_CTXNO_UNI, runlen >> 1);
+                mq.encode(T1_CTXNO_UNI, runlen & 1);
+                enc_clnpass_step<kDist>(mq, zc, flags, f, datap, bpno, one, nm, 1U, runlen, 4U, stride);
+                *f = flags;
+                datap += 4 - runlen;
             } else {
-                // a column outside run mode: its candidates are fixed here, at its start. A row is coded
-                // (zero coding, and sign coding when it turns significant) when it is neither significant
-                // nor visited, and coding a row sets that row's own sigma and the neighbour bits of the adjacent rows
-                // in the same word (how row r + 1 sees row r: the contexts read the live *f), not another row's own
-                // sigma and pi bits, so the set cannot change inside the column.
-                // Row r is bit 3r of cand (sigma at bit 4 + 3r, pi at bit 21 + 3r of the word); the rows are
-                // unrolled, so that each one's shifts and its update_flags branches are constants.
-                const OPJ_UINT32 cand = ~((*f >> 4) | (*f >> 21)) & 0x249U;
-                enc_clnpass_row<0>(t1, f, datap, cand, one, nmsedec, bpno);
-                enc_clnpass_row<1>(t1, f, datap, cand, one, nmsedec, bpno);
-                enc_clnpass_row<2>(t1, f, datap, cand, one, nmsedec, bpno);
-                enc_clnpass_row<3>(t1, f, datap, cand, one, nmsedec, bpno);
-                *f &= ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3);
+                const OPJ_UINT32 cand = ~((flags >> 4) | (flags >> 21)) & 0x249U;
+                enc_clnpass_row<kDist, 0>(mq, zc, flags, f, datap, cand, one, nm, bpno, stride);
+                enc_clnpass_row<kDist, 1>(mq, zc, flags, f, datap, cand, one, nm, bpno, stride);
+                enc_clnpass_row<kDist, 2>(mq, zc, flags, f, datap, cand, one, nm, bpno, stride);
+                enc_clnpass_row<kDist, 3>(mq, zc, flags, f, datap, cand, one, nm, bpno, stride);
+                *f = flags & ~(T1_PI_0 | T1_PI_1 | T1_PI_2 | T1_PI_3);
                 datap += 4;
-                continue;
             }
-            enc_clnpass_step(t1, f, datap, bpno, one, nmsedec, agg, runlen, 4U);
-            datap += 4 - runlen;
         }
     }
-    if (k < t1->h) {
-        const OPJ_UINT32 agg = 0;
-        const OPJ_UINT32 runlen = 0;
-        for (i = 0; i < t1->w; ++i, f++) {
-            enc_clnpass_step(t1, f, datap, bpno, one, nmsedec, agg, runlen, t1->h - k);
-            datap += t1->h - k;
+    if constexpr (kSide == 0U) {
+        if (k < h) {
+            const OPJ_UINT32 rem = h - k;
+            for (i = 0; i < w; ++i, f++) {
+                opj_flag_t flags = *f;
+                enc_clnpass_step<kDist>(mq, zc, flags, f, datap, bpno, one, nm, 0U, 0U, rem, stride);
+                *f = flags;
+                datap += rem;
+            }
         }
+    }
+    mq.finish(t1->mqc);
+    if constexpr (kDist) {
+        *nmsedec = nm;
     }
 }
 
@@ -480,34 +502,10 @@ double getwmsedec(OPJ_INT32 nmsedec, OPJ_UINT32 compno, OPJ_UINT32 level, OPJ_UI
     return wmsedec;
 }
 
-}  // namespace
-
-EncT1* enc_t1_create(const Allocator& alloc) noexcept
-{
-    void* mem = alloc.allocate(sizeof(EncT1), 64);
-    if (!mem) {
-        return nullptr;
-    }
-    auto* t1 = static_cast<EncT1*>(mem);
-    std::memset(static_cast<void*>(t1), 0, sizeof(EncT1));
-    return t1;
-}
-
-void enc_t1_destroy(EncT1* t1, const Allocator& alloc) noexcept
-{
-    if (t1) {
-        alloc.release(t1, sizeof(EncT1));
-    }
-}
-
-std::int32_t* enc_t1_data(EncT1* t1) noexcept
-{
-    return t1->data;
-}
-
-bool enc_t1_encode(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t compno,
-                   std::uint32_t level, bool reversible, double stepsize, const double* mct_norms,
-                   std::uint32_t mct_numcomps) noexcept
+template <bool kDist>
+bool enc_t1_encode_impl(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t compno,
+                        std::uint32_t level, bool reversible, double stepsize, const double* mct_norms,
+                        std::uint32_t mct_numcomps) noexcept
 {
     double cumwmsedec = 0.0;
     MqEnc* mqc = &t1->mqc;
@@ -516,10 +514,11 @@ bool enc_t1_encode(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t
     OPJ_UINT32 passtype;
     OPJ_INT32 nmsedec = 0;
     OPJ_INT32 max;
-    double tempwmsedec;
 
     t1->w = static_cast<OPJ_UINT32>(cblk.x1 - cblk.x0);
     t1->h = static_cast<OPJ_UINT32>(cblk.y1 - cblk.y0);
+    const bool is_64x64 = (t1->w == 64U && t1->h == 64U);
+    const bool is_32x32 = (t1->w == 32U && t1->h == 32U);
 
     // opj_t1_allocate_buffers: the flags of an empty code-block, with the border rows that stop the
     // passes and the padding of a height that is no multiple of four
@@ -576,21 +575,52 @@ bool enc_t1_encode(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t
     for (passno = 0; bpno >= 0; ++passno) {
         EncPass* pass = &t1->passes[passno];
 
-        switch (passtype) {
-        case 0:
-            enc_sigpass(t1, bpno, &nmsedec);
-            break;
-        case 1:
-            enc_refpass(t1, bpno, &nmsedec);
-            break;
-        case 2:
-            enc_clnpass(t1, bpno, &nmsedec);
-            break;
+        if (is_64x64) {
+            switch (passtype) {
+            case 0:
+                enc_sigpass<kDist, 64U>(t1, bpno, &nmsedec);
+                break;
+            case 1:
+                enc_refpass<kDist, 64U>(t1, bpno, &nmsedec);
+                break;
+            case 2:
+                enc_clnpass<kDist, 64U>(t1, bpno, &nmsedec);
+                break;
+            }
+        } else if (is_32x32) {
+            switch (passtype) {
+            case 0:
+                enc_sigpass<kDist, 32U>(t1, bpno, &nmsedec);
+                break;
+            case 1:
+                enc_refpass<kDist, 32U>(t1, bpno, &nmsedec);
+                break;
+            case 2:
+                enc_clnpass<kDist, 32U>(t1, bpno, &nmsedec);
+                break;
+            }
+        } else {
+            switch (passtype) {
+            case 0:
+                enc_sigpass<kDist, 0U>(t1, bpno, &nmsedec);
+                break;
+            case 1:
+                enc_refpass<kDist, 0U>(t1, bpno, &nmsedec);
+                break;
+            case 2:
+                enc_clnpass<kDist, 0U>(t1, bpno, &nmsedec);
+                break;
+            }
         }
 
-        tempwmsedec = getwmsedec(nmsedec, compno, level, orient, bpno, reversible, stepsize, mct_norms, mct_numcomps);
-        cumwmsedec += tempwmsedec;
-        pass->distortiondec = cumwmsedec;
+        if constexpr (kDist) {
+            const double tempwmsedec =
+                getwmsedec(nmsedec, compno, level, orient, bpno, reversible, stepsize, mct_norms, mct_numcomps);
+            cumwmsedec += tempwmsedec;
+            pass->distortiondec = cumwmsedec;
+        } else {
+            pass->distortiondec = 0.0;
+        }
 
         if (passtype == 2 && bpno == 0) {
             /* the last cleanup pass terminates the code-block */
@@ -639,6 +669,47 @@ bool enc_t1_encode(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t
     }
 
     return true;
+}
+
+}  // namespace
+
+EncT1* enc_t1_create(const Allocator& alloc) noexcept
+{
+    void* mem = alloc.allocate(sizeof(EncT1), 64);
+    if (!mem) {
+        return nullptr;
+    }
+    auto* t1 = static_cast<EncT1*>(mem);
+    // Avoid zeroing the 44 KiB coefficient/flag/pass/output scratch buffers on creation:
+    // every active entry is written or cleared per code-block before it is read.
+    t1->mqc = MqEnc{};
+    t1->w = 0;
+    t1->h = 0;
+    return t1;
+}
+
+void enc_t1_destroy(EncT1* t1, const Allocator& alloc) noexcept
+{
+    if (t1) {
+        alloc.release(t1, sizeof(EncT1));
+    }
+}
+
+std::int32_t* enc_t1_data(EncT1* t1) noexcept
+{
+    return t1->data;
+}
+
+bool enc_t1_encode(EncT1* t1, EncCblk& cblk, std::uint32_t orient, std::uint32_t compno,
+                   std::uint32_t level, bool reversible, double stepsize, const double* mct_norms,
+                   std::uint32_t mct_numcomps) noexcept
+{
+    return enc_t1_encode_impl<true>(t1, cblk, orient, compno, level, reversible, stepsize, mct_norms, mct_numcomps);
+}
+
+bool enc_t1_encode_all_passes(EncT1* t1, EncCblk& cblk, std::uint32_t orient) noexcept
+{
+    return enc_t1_encode_impl<false>(t1, cblk, orient, 0, 0, true, 0.0, nullptr, 0);
 }
 
 bool enc_t1_commit(const EncT1* t1, Arena& arena, EncCblk& cblk) noexcept

@@ -172,4 +172,105 @@ struct MqEnc {
     }
 };
 
+// Register-resident MQ encoder state for a coding pass: keeps a, c, ct and bp in locals across
+// decisions so stores through bp or into the flag and sample buffers do not force reloads from MqEnc.
+struct MqEncRun {
+    std::uint32_t a, c, ct;
+    std::uint8_t* bp;
+    std::uint8_t* limit;
+    bool overflow;
+    std::uint8_t* ctxs;
+
+    explicit MqEncRun(MqEnc& m) noexcept
+        : a(m.a), c(m.c), ct(m.ct), bp(m.bp), limit(m.limit), overflow(m.overflow), ctxs(m.ctxs)
+    {
+    }
+
+    NJ2K_FORCE_INLINE void finish(MqEnc& m) const noexcept
+    {
+        m.a = a;
+        m.c = c;
+        m.ct = ct;
+        m.bp = bp;
+        m.overflow = overflow;
+    }
+
+    void byteout() noexcept
+    {
+        if (bp >= limit) {
+            overflow = true;
+            bp = limit - 1;
+        }
+        if (*bp == 0xff) {
+            bp++;
+            *bp = static_cast<std::uint8_t>(c >> 20);
+            c &= 0xfffff;
+            ct = 7;
+        } else if ((c & 0x8000000) == 0) {
+            bp++;
+            *bp = static_cast<std::uint8_t>(c >> 19);
+            c &= 0x7ffff;
+            ct = 8;
+        } else {
+            (*bp)++;
+            if (*bp == 0xff) {
+                c &= 0x7ffffff;
+                bp++;
+                *bp = static_cast<std::uint8_t>(c >> 20);
+                c &= 0xfffff;
+                ct = 7;
+            } else {
+                bp++;
+                *bp = static_cast<std::uint8_t>(c >> 19);
+                c &= 0x7ffff;
+                ct = 8;
+            }
+        }
+    }
+
+    void renorm_slow(std::uint32_t k) noexcept
+    {
+        do {
+            c <<= ct;
+            k -= ct;
+            byteout();
+        } while (k >= ct);
+        c <<= k;
+        ct -= k;
+    }
+
+    NJ2K_FORCE_INLINE void encode(std::uint32_t ctxno, std::uint32_t d) noexcept
+    {
+        assert(d <= 1U);
+        const std::uint32_t i = ctxs[ctxno];
+        const MqEncState e = kMqEncStates.t[i];
+        const std::uint32_t q = e.qe;
+        const std::uint32_t lps = (i ^ d) & 1U;
+        const std::uint32_t an = a - q;
+        const std::uint32_t swap = static_cast<std::uint32_t>(an < q) ^ lps;
+#if defined(__GNUC__) && !defined(__clang__)
+        const std::uint32_t mswap = 0U - swap;
+        a = an ^ ((an ^ q) & mswap);
+        c += q & ~mswap;
+        const std::uint32_t next = reinterpret_cast<const std::uint8_t*>(&kMqEncStates.t[i])[2U + lps];
+        const std::uint32_t mkeep = 0U - (((an >> 15) & ~lps) & 1U);
+        ctxs[ctxno] = static_cast<std::uint8_t>(next ^ ((next ^ i) & mkeep));
+#else
+        a = swap ? q : an;
+        c += swap ? 0U : q;
+        const std::uint32_t next = lps ? e.nlps : e.nmps;
+        const bool keep = (lps | (an & 0x8000U)) == 0x8000U;
+        ctxs[ctxno] = static_cast<std::uint8_t>(keep ? i : next);
+#endif
+        const std::uint32_t k = mq_shifts(a);
+        a <<= k;
+        if (k < ct) {
+            c <<= k;
+            ct -= k;
+        } else {
+            renorm_slow(k);
+        }
+    }
+};
+
 }  // namespace nj2k::detail
