@@ -83,8 +83,16 @@ struct TileComp {
 // [y0, y1) of resolution resno (band 0 LL, 1 HL, 2 LH, 3 HH) meets the tile-component, widened by
 // the filter's margin, as OpenJPEG computes it. Tier-2 (which packets to read) and Tier-1 (which
 // code-blocks to decode) take the same answer.
-inline bool area_of_interest(const TileComp& tilec, std::uint32_t resno, std::uint32_t bandno, std::uint32_t x0,
-                             std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) noexcept
+struct BandInterest {
+    std::uint32_t x0, y0, x1, y1;
+
+    bool intersects(std::uint32_t bx0, std::uint32_t by0, std::uint32_t bx1, std::uint32_t by1) const noexcept
+    {
+        return bx0 < x1 && by0 < y1 && bx1 > x0 && by1 > y0;
+    }
+};
+
+inline BandInterest band_interest(const TileComp& tilec, std::uint32_t resno, std::uint32_t bandno) noexcept
 {
     const std::uint32_t filter_margin = (tilec.params.style->qmfbid == 1) ? 2 : 3;
     const std::uint32_t nb = (resno == 0) ? tilec.numresolutions - 1 : tilec.numresolutions - resno;
@@ -100,7 +108,13 @@ inline bool area_of_interest(const TileComp& tilec, std::uint32_t resno, std::ui
     tby0 = tby0 < filter_margin ? 0 : tby0 - filter_margin;
     tbx1 = tbx1 > UINT32_MAX - filter_margin ? UINT32_MAX : tbx1 + filter_margin;  // opj_uint_adds
     tby1 = tby1 > UINT32_MAX - filter_margin ? UINT32_MAX : tby1 + filter_margin;
-    return x0 < tbx1 && y0 < tby1 && x1 > tbx0 && y1 > tby0;
+    return BandInterest{tbx0, tby0, tbx1, tby1};
+}
+
+inline bool area_of_interest(const TileComp& tilec, std::uint32_t resno, std::uint32_t bandno, std::uint32_t x0,
+                             std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) noexcept
+{
+    return band_interest(tilec, resno, bandno).intersects(x0, y0, x1, y1);
 }
 
 // Packed packet headers being consumed: PPM for the whole codestream, PPT for a tile.

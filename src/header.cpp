@@ -736,23 +736,6 @@ std::int64_t Source::bytes_left() const noexcept
     return stream_ ? stream_->bytes_left() : std::int64_t(size_ - at_);
 }
 
-void Quantization::step(std::uint32_t band, std::uint32_t& expn, std::uint32_t& mant) const noexcept
-{
-    if (qntsty == kQntDerived) {
-        const std::int32_t e0 = steps[0] >> 11;
-        const std::int32_t e = band == 0 ? e0 : e0 - std::int32_t((band - 1) / 3);
-        expn = e > 0 ? std::uint32_t(e) : 0;
-        mant = steps[0] & 0x7FFu;
-        return;
-    }
-    if (band < nbands) {
-        expn = steps[band] >> 11;
-        mant = steps[band] & 0x7FFu;
-    } else {
-        expn = mant = 0;
-    }
-}
-
 nj2k_status_t read_main_header(Source& src, Arena& arena, const Messages& msg, const HeaderSettings& set,
                                MainHeader*& out) noexcept
 {

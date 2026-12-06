@@ -1438,7 +1438,11 @@ struct Walk {
         if (st == NJ2K_OK && threaded_tile(t, tj)) {
             tile_exec = &jobs;
         } else if (st == NJ2K_OK) {
-            if (!d.t1.ready(d.allocator) || !d.t1.reserve(d.allocator, t.largest_cblk_bytes()) ||
+            // Tier-2 takes disjoint contributions from these tile bytes. No one
+            // code-block can exceed the entire input: retained capacity for it
+            // proves that the sizing walk and reserve call cannot grow anything.
+            if (!d.t1.ready(d.allocator) ||
+                (!d.t1.holds(in.size) && !d.t1.reserve(d.allocator, t.largest_cblk_bytes())) ||
                 !d.dwt.ensure(d.allocator, t.dwt_scratch_bytes_needed())) {
                 st = nomem();
             }
