@@ -226,8 +226,13 @@ nj2k_add_test(neoj2k_layers nj2k_diff layers --a neoj2k --files "${NJ2K_CORPUS}"
 if(NJ2K_TEST_NIGHTLY)
   nj2k_add_test(neoj2k_cuts_nightly nj2k_diff verify --a neoj2k --ref "${_nj2k_ref_nightly}" --root "${NJ2K_CORPUS}")
 endif()
-nj2k_add_test(conformance_class1_neoj2k nj2k_conformance --a neoj2k --data "${NJ2K_TESTDATA}")
-set_tests_properties(conformance_class1_neoj2k PROPERTIES SKIP_RETURN_CODE 77)
+nj2k_add_test(conformance_class0_neoj2k nj2k_conformance --a neoj2k --data "${NJ2K_TESTDATA}" --suite class0)
+nj2k_add_test(conformance_class1_neoj2k nj2k_conformance --a neoj2k --data "${NJ2K_TESTDATA}" --suite class1)
+nj2k_add_test(conformance_class1hf_neoj2k nj2k_conformance --a neoj2k --data "${NJ2K_TESTDATA}" --suite class1hf)
+nj2k_add_test(conformance_jp2_neoj2k nj2k_conformance --a neoj2k --data "${NJ2K_TESTDATA}" --suite jp2)
+nj2k_add_test(conformance_encoder_neoj2k nj2k_conformance --a neoj2k --suite encoder)
+set_tests_properties(conformance_class0_neoj2k conformance_class1_neoj2k conformance_class1hf_neoj2k
+                     conformance_jp2_neoj2k PROPERTIES SKIP_RETURN_CODE 77)
 if(EXISTS "${NJ2K_TESTDATA}/input/conformance")
   nj2k_add_test(neoj2k_conformance_differential nj2k_diff compare --a oracle --b neoj2k --jp2
                 --files "${NJ2K_TESTDATA}/input/conformance" --mode plain,strict,viewer --reduce 0-5)
@@ -269,8 +274,9 @@ if(TARGET nj2k_oracle_counting)
                 --ref "${CMAKE_CURRENT_SOURCE_DIR}/oracle-known-resource-defects.txt"
                 --root "${CMAKE_CURRENT_SOURCE_DIR}/known-defects")
 endif()
-nj2k_add_test(conformance_class1 nj2k_conformance --a oracle --data "${NJ2K_TESTDATA}")
-set_tests_properties(conformance_class1 PROPERTIES SKIP_RETURN_CODE 77)
+nj2k_add_test(conformance_class0 nj2k_conformance --a oracle --data "${NJ2K_TESTDATA}" --suite class0)
+nj2k_add_test(conformance_class1 nj2k_conformance --a oracle --data "${NJ2K_TESTDATA}" --suite class1)
+set_tests_properties(conformance_class0 conformance_class1 PROPERTIES SKIP_RETURN_CODE 77)
 
 # The oracle's encoder gives the committed corpus byte for byte on this compiler and platform (the
 # corpus was written on Windows with MSVC): the encoder oracle stage 6a relies on.

@@ -50,6 +50,9 @@ struct Request {
     // compatibility header answers false, so only a library with OpenJPEG's own answer takes such a request
     // (the oracle, the openjp2 module).
     int threads = 0;
+    // Plain and Strict: decode only one codestream component (opj_set_decoded_components with
+    // apply_color_transforms = FALSE), as ISO/IEC 15444-4 Class 0 requires (-1 decodes all).
+    int single_component = -1;
 };
 
 // Whether bytes start with the JP2 signature box.

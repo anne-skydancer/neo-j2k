@@ -28,6 +28,7 @@
     X(opj_stream_set_write_function) X(opj_stream_set_skip_function)                               \
     X(opj_stream_set_seek_function) X(opj_decoder_set_strict_mode) X(opj_read_header)              \
     X(opj_get_cstr_info) X(opj_destroy_cstr_info) X(opj_set_decoded_resolution_factor)             \
+    X(opj_set_decoded_components)                                                                  \
     X(opj_decode) X(opj_end_decompress) X(opj_destroy_codec) X(opj_image_destroy) X(opj_version)   \
     X(opj_set_default_encoder_parameters) X(opj_create_compress) X(opj_setup_encoder)               \
     X(opj_start_compress) X(opj_encode) X(opj_end_compress) X(opj_image_create)                    \
@@ -343,6 +344,13 @@ inline nj2k::test::Outcome replay_plain(const Api& A, const nj2k::test::Request&
         !A.opj_set_decoded_resolution_factor(s.codec, static_cast<OPJ_UINT32>(rq.reduce))) {
         fail(out, "header", s.messages);
         return out;
+    }
+    if (rq.single_component >= 0) {
+        const OPJ_UINT32 comp = static_cast<OPJ_UINT32>(rq.single_component);
+        if (!A.opj_set_decoded_components(s.codec, 1, &comp, OPJ_FALSE)) {
+            fail(out, "header", s.messages);
+            return out;
+        }
     }
     const bool decoded = A.opj_decode(s.codec, s.stream, s.image) != 0;
     const bool ended = decoded && A.opj_end_decompress(s.codec, s.stream) != 0;

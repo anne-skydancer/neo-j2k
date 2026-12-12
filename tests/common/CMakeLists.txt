@@ -9,6 +9,7 @@ add_library(nj2k_test_common STATIC
   generated.cpp
   j2k_scan.cpp
   pgx.cpp
+  tiff_ref.cpp
   load.cpp
   viewer.cpp
   header_facts.cpp
