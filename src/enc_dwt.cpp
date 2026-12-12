@@ -51,6 +51,9 @@
 #include <cmath>
 #include <cstring>
 #include <type_traits>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "enc_tile.h"
 
@@ -200,16 +203,34 @@ void lift97(float* w, std::uint32_t n, bool even, std::uint32_t stride, std::uin
     step2(w, stride, nl, b, a, static_cast<std::uint32_t>(sn), static_cast<std::uint32_t>(imin(sn, dn - std::int32_t(a))),
           kDelta);
     // the low-pass samples by 1/K, the high-pass ones by K
-    for (std::int32_t i = 0; i < sn; ++i) {
-        float* x = w + std::size_t(a + 2 * static_cast<std::uint32_t>(i)) * stride;
-        for (std::uint32_t c = 0; c < nl; c++) {
-            x[c] *= kInvK;
+#if defined(__AVX2__)
+    if (nl == 16 && stride == 16) {
+        const __m256 vinvk = _mm256_set1_ps(kInvK);
+        const __m256 vk = _mm256_set1_ps(kK);
+        for (std::int32_t i = 0; i < sn; ++i) {
+            float* x = w + std::size_t(a + 2 * static_cast<std::uint32_t>(i)) * 16;
+            _mm256_storeu_ps(x, _mm256_mul_ps(_mm256_loadu_ps(x), vinvk));
+            _mm256_storeu_ps(x + 8, _mm256_mul_ps(_mm256_loadu_ps(x + 8), vinvk));
         }
-    }
-    for (std::int32_t i = 0; i < dn; ++i) {
-        float* x = w + std::size_t(b + 2 * static_cast<std::uint32_t>(i)) * stride;
-        for (std::uint32_t c = 0; c < nl; c++) {
-            x[c] *= kK;
+        for (std::int32_t i = 0; i < dn; ++i) {
+            float* x = w + std::size_t(b + 2 * static_cast<std::uint32_t>(i)) * 16;
+            _mm256_storeu_ps(x, _mm256_mul_ps(_mm256_loadu_ps(x), vk));
+            _mm256_storeu_ps(x + 8, _mm256_mul_ps(_mm256_loadu_ps(x + 8), vk));
+        }
+    } else
+#endif
+    {
+        for (std::int32_t i = 0; i < sn; ++i) {
+            float* x = w + std::size_t(a + 2 * static_cast<std::uint32_t>(i)) * stride;
+            for (std::uint32_t c = 0; c < nl; c++) {
+                x[c] *= kInvK;
+            }
+        }
+        for (std::int32_t i = 0; i < dn; ++i) {
+            float* x = w + std::size_t(b + 2 * static_cast<std::uint32_t>(i)) * stride;
+            for (std::uint32_t c = 0; c < nl; c++) {
+                x[c] *= kK;
+            }
         }
     }
 }
@@ -219,21 +240,48 @@ void step2_fixed(float* w, std::uint32_t a, std::uint32_t b, std::uint32_t end,
            std::uint32_t m, float cst) noexcept
 {
     const std::uint32_t imax = end < m ? end : m;
-    for (std::uint32_t i = 0; i < imax; ++i) {
-        const std::uint32_t p = b + 2 * i;
-        const float* left = w + std::size_t(i == 0 ? a : p - 1) * stride;
-        const float* right = w + std::size_t(p + 1) * stride;
-        float* dst = w + std::size_t(p) * stride;
-        for (std::uint32_t c = 0; c < nl; c++) {
-            dst[c] += (left[c] + right[c]) * cst;
+#if defined(__AVX2__)
+    if constexpr (nl == 16 && stride == 16) {
+        const __m256 vc = _mm256_set1_ps(cst);
+        for (std::uint32_t i = 0; i < imax; ++i) {
+            const std::uint32_t p = b + 2 * i;
+            const float* left = w + std::size_t(i == 0 ? a : p - 1) * 16;
+            const float* right = w + std::size_t(p + 1) * 16;
+            float* dst = w + std::size_t(p) * 16;
+            const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(left), _mm256_loadu_ps(right));
+            const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(left + 8), _mm256_loadu_ps(right + 8));
+            _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_loadu_ps(dst), _mm256_mul_ps(s0, vc)));
+            _mm256_storeu_ps(dst + 8, _mm256_add_ps(_mm256_loadu_ps(dst + 8), _mm256_mul_ps(s1, vc)));
         }
-    }
-    if (m < end) {
-        const std::uint32_t p = b + 2 * imax;
-        const float* prev = w + std::size_t(p - 1) * stride;
-        float* dst = w + std::size_t(p) * stride;
-        for (std::uint32_t c = 0; c < nl; c++) {
-            dst[c] += (2 * prev[c]) * cst;
+        if (m < end) {
+            const std::uint32_t p = b + 2 * imax;
+            const float* prev = w + std::size_t(p - 1) * 16;
+            float* dst = w + std::size_t(p) * 16;
+            const __m256 two = _mm256_set1_ps(2.0f);
+            const __m256 s0 = _mm256_mul_ps(two, _mm256_loadu_ps(prev));
+            const __m256 s1 = _mm256_mul_ps(two, _mm256_loadu_ps(prev + 8));
+            _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_loadu_ps(dst), _mm256_mul_ps(s0, vc)));
+            _mm256_storeu_ps(dst + 8, _mm256_add_ps(_mm256_loadu_ps(dst + 8), _mm256_mul_ps(s1, vc)));
+        }
+    } else
+#endif
+    {
+        for (std::uint32_t i = 0; i < imax; ++i) {
+            const std::uint32_t p = b + 2 * i;
+            const float* left = w + std::size_t(i == 0 ? a : p - 1) * stride;
+            const float* right = w + std::size_t(p + 1) * stride;
+            float* dst = w + std::size_t(p) * stride;
+            for (std::uint32_t c = 0; c < nl; c++) {
+                dst[c] += (left[c] + right[c]) * cst;
+            }
+        }
+        if (m < end) {
+            const std::uint32_t p = b + 2 * imax;
+            const float* prev = w + std::size_t(p - 1) * stride;
+            float* dst = w + std::size_t(p) * stride;
+            for (std::uint32_t c = 0; c < nl; c++) {
+                dst[c] += (2 * prev[c]) * cst;
+            }
         }
     }
 }
@@ -256,16 +304,34 @@ void lift97_fixed(float* w, std::uint32_t n, bool even) noexcept
     step2_fixed<stride, nl>(w, b, a, static_cast<std::uint32_t>(sn), static_cast<std::uint32_t>(imin(sn, dn - std::int32_t(a))),
           kDelta);
     // the low-pass samples by 1/K, the high-pass ones by K
-    for (std::int32_t i = 0; i < sn; ++i) {
-        float* x = w + std::size_t(a + 2 * static_cast<std::uint32_t>(i)) * stride;
-        for (std::uint32_t c = 0; c < nl; c++) {
-            x[c] *= kInvK;
+#if defined(__AVX2__)
+    if (nl == 16 && stride == 16) {
+        const __m256 vinvk = _mm256_set1_ps(kInvK);
+        const __m256 vk = _mm256_set1_ps(kK);
+        for (std::int32_t i = 0; i < sn; ++i) {
+            float* x = w + std::size_t(a + 2 * static_cast<std::uint32_t>(i)) * 16;
+            _mm256_storeu_ps(x, _mm256_mul_ps(_mm256_loadu_ps(x), vinvk));
+            _mm256_storeu_ps(x + 8, _mm256_mul_ps(_mm256_loadu_ps(x + 8), vinvk));
         }
-    }
-    for (std::int32_t i = 0; i < dn; ++i) {
-        float* x = w + std::size_t(b + 2 * static_cast<std::uint32_t>(i)) * stride;
-        for (std::uint32_t c = 0; c < nl; c++) {
-            x[c] *= kK;
+        for (std::int32_t i = 0; i < dn; ++i) {
+            float* x = w + std::size_t(b + 2 * static_cast<std::uint32_t>(i)) * 16;
+            _mm256_storeu_ps(x, _mm256_mul_ps(_mm256_loadu_ps(x), vk));
+            _mm256_storeu_ps(x + 8, _mm256_mul_ps(_mm256_loadu_ps(x + 8), vk));
+        }
+    } else
+#endif
+    {
+        for (std::int32_t i = 0; i < sn; ++i) {
+            float* x = w + std::size_t(a + 2 * static_cast<std::uint32_t>(i)) * stride;
+            for (std::uint32_t c = 0; c < nl; c++) {
+                x[c] *= kInvK;
+            }
+        }
+        for (std::int32_t i = 0; i < dn; ++i) {
+            float* x = w + std::size_t(b + 2 * static_cast<std::uint32_t>(i)) * stride;
+            for (std::uint32_t c = 0; c < nl; c++) {
+                x[c] *= kK;
+            }
         }
     }
 }
@@ -524,7 +590,21 @@ void enc_calc_stepsizes(std::uint32_t numres, std::uint32_t prec, bool reversibl
 void enc_rct(std::int32_t* __restrict c0, std::int32_t* __restrict c1, std::int32_t* __restrict c2,
              std::size_t n) noexcept
 {
-    for (std::size_t i = 0; i < n; ++i) {
+    std::size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        const __m256i r = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c0 + i));
+        const __m256i g = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c1 + i));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c2 + i));
+        const __m256i y = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(r, _mm256_slli_epi32(g, 1)), b), 2);
+        const __m256i u = _mm256_sub_epi32(b, g);
+        const __m256i v = _mm256_sub_epi32(r, g);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(c0 + i), y);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(c1 + i), u);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(c2 + i), v);
+    }
+#endif
+    for (; i < n; ++i) {
         std::int32_t r = c0[i];
         std::int32_t g = c1[i];
         std::int32_t b = c2[i];
@@ -539,7 +619,30 @@ void enc_rct(std::int32_t* __restrict c0, std::int32_t* __restrict c1, std::int3
 
 void enc_ict(float* __restrict c0, float* __restrict c1, float* __restrict c2, std::size_t n) noexcept
 {
-    for (std::size_t i = 0; i < n; ++i) {
+    std::size_t i = 0;
+#if defined(__AVX2__)
+    const __m256 ky_r = _mm256_set1_ps(0.299f);
+    const __m256 ky_g = _mm256_set1_ps(0.587f);
+    const __m256 ky_b = _mm256_set1_ps(0.114f);
+    const __m256 ku_r = _mm256_set1_ps(-0.16875f);
+    const __m256 ku_g = _mm256_set1_ps(0.331260f);
+    const __m256 ku_b = _mm256_set1_ps(0.5f);
+    const __m256 kv_r = _mm256_set1_ps(0.5f);
+    const __m256 kv_g = _mm256_set1_ps(0.41869f);
+    const __m256 kv_b = _mm256_set1_ps(0.08131f);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 r = _mm256_loadu_ps(c0 + i);
+        const __m256 g = _mm256_loadu_ps(c1 + i);
+        const __m256 b = _mm256_loadu_ps(c2 + i);
+        const __m256 y = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ky_r, r), _mm256_mul_ps(ky_g, g)), _mm256_mul_ps(ky_b, b));
+        const __m256 u = _mm256_add_ps(_mm256_sub_ps(_mm256_mul_ps(ku_r, r), _mm256_mul_ps(ku_g, g)), _mm256_mul_ps(ku_b, b));
+        const __m256 v = _mm256_sub_ps(_mm256_sub_ps(_mm256_mul_ps(kv_r, r), _mm256_mul_ps(kv_g, g)), _mm256_mul_ps(kv_b, b));
+        _mm256_storeu_ps(c0 + i, y);
+        _mm256_storeu_ps(c1 + i, u);
+        _mm256_storeu_ps(c2 + i, v);
+    }
+#endif
+    for (; i < n; ++i) {
         float r = c0[i];
         float g = c1[i];
         float b = c2[i];
