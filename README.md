@@ -28,17 +28,17 @@ Licence: BSD-2-Clause (`LICENSE`). Code ported from OpenJPEG keeps its own BSD-2
 - **Encoding**: RLCP, 64 x 64 code-blocks, 5/3 lossless or 9/7 with rate layers, the colour transform, 8-bit
   components of up to 4,096 samples a side, through OpenJPEG's encoder API, with codestreams byte for byte
   OpenJPEG's (`encode_unit`, the encode fuzz target). The rest of OpenJPEG's encoder gives `NJ2K_E_UNSUPPORTED`
-  (the j2k-extra module). From 256 x 256 it uses parallel component wavelets and Tier-1 code-block batches when
-  the host lends an executor; smaller uploads remain serial. Codestream bytes are identical at every
-  concurrency (`doc/api.md`, `doc/bench.md`).
+  (the j2k-extra module). From 128 x 128 it parallelizes DC level-shift/colour transform, component wavelets and
+  dynamic work-stealing Tier-1 code-blocks when the host lends an executor; smaller uploads remain serial.
+  Codestream bytes are identical at every concurrency (`doc/api.md`, `doc/bench.md`).
 - **Bounded resources**: the decoder limits bound the work and the memory a codestream can ask for, checked from
   its headers before anything is allocated. A decoder has none unless it is given some: without them it
   decodes any size the format allows. The profiles are in `doc/api.md`; "Example implementations" lists the
   ones that ship.
 - **Threads**: the library starts no thread; a host lends it an executor (`nj2k_decoder_set_executor` or
-  `nj2k_encoder_set_executor`), and a tile whose largest component has 2^18 samples or more is split across it,
-  with the same output at any thread count. The host lends only when it has idle cores (stage 5b,
-  `doc/api.md`).
+  `nj2k_encoder_set_executor`), and a tile whose largest component has 2^18 samples (512 x 512) or more — or 2^14
+  samples (128 x 128) with at least 16 KiB of coded bytes at full resolution — is split across it, with the same
+  output at any thread count. The host lends only when it has idle cores (stage 5b, `doc/api.md`).
 - **Small images and defined partial decodes**: everything around the arithmetic is rebuilt for them; the
   arithmetic itself is OpenJPEG 2.5.4's.
 - **Rust**: the [native Rust crate](https://github.com/anne-skydancer/neoj2k-rust) implements the same core
@@ -118,105 +118,87 @@ accepting invalid input, neo-j2k follows the standard and lists the departure wi
 - ASan, UBSan, ThreadSanitizer and MemorySanitizer builds;
 - libFuzzer targets under ClusterFuzzLite on every PR and nightly.
 
-## November 27 benchmark snapshot
+## December 12 benchmark snapshot
 
-These dated results apply to the source commits and configurations listed below.
-They use single-threaded, warmed, batched measurements: Linux decode produces I32
-planes, while the separate Windows comparison produces interleaved U8 pixels.
+Measured on **2026-12-12** on an AMD Ryzen 9 9950X3D (Windows x64) across 1-thread (`1T`) and
+4-thread (`4T`) execution:
+- **`neo-j2k` C++** (`813408c`, v0.1.3): MSVC Release (`/O2 /arch:AVX2`), tested both natively
+  (`neoj2k_static.lib`, `nj2k_*` API into preallocated planar `U8` buffers with a persistent
+  4-thread executor) and through the drop-in **`openjp2.dll` compatibility module** (`opj_*` API
+  using Win32 `TP_WORK` / POSIX `SharedPool`).
+- **`neoj2k-rust`** (`fc35c8f`, v0.1.3): `#![forbid(unsafe_code)]`, `rustc 1.100.0` Release
+  (`target-cpu=x86-64-v3`, `lto = "fat"`, `codegen-units = 1`), `Decoder::decode_into` (`U8` planes)
+  with a persistent 4-thread `rayon` executor.
+- **`OpenJPEG 2.5.4`**: pinned reference build (`nj2k_oracle.lib`, MSVC `/O2 /arch:AVX2`,
+  `opj_codec_set_threads`).
+- **`KDU 8.6.1`**: embedded Kakadu 8.6.1 (`set_fast` viewer path) recovered from upstream
+  Firestorm 81788 (`LLImageJ2CKDU`). Upstream Firestorm runs single-threaded per image (`1T` only),
+  so `4T` speedups vs KDU compare 4-thread `neo-j2k` / `neoj2k-rust` against KDU's `1T` per-image
+  time.
 
-A [separate benchmark dashboard](https://neo-j2k-live-benchmark-annes.roomyginger64.chatgpt.site/)
-tracks later measurements with warm and cold CPU data-cache conditions and one or
-eight codec threads. Its full corpus coverage remains incomplete. Compare results
-within matching inputs, output formats and timing protocols.
+All timings are **median milliseconds** across 5 timed batched rounds (3 rounds at `2,048²`–`4,096²`)
+in persistent worker processes with rotated codec execution order per bucket; fresh codec instances
+are created and destroyed on every iteration. Lower is faster.
 
-Measured on **2026-11-27**, after the partial-download correction, on an AMD Ryzen 9
-9950X3D with one thread pinned to one logical CPU. The three-way tables use Linux/WSL2
-and AVX2 builds. Rust is `0cb2f3f`, C++ is `0535cc9`, both version 0.1.3. The timed
-OpenJPEG reference is **unmodified upstream 2.5.4**, commit `6c4a29b`, built independently
-of the patched correctness oracle. Inputs are deterministic synthetic images.
+### Decode — Synthetic RGBA (`strict = false`, planar `U8`)
 
-Each timing cell gives **milliseconds / megapixels per second**. Lower latency and
-higher throughput are faster. Decode throughput counts output pixels after reduction.
-Encode throughput counts input pixels. Speedup is OpenJPEG time divided by the
-candidate time. Values use the median of three process medians.
+| Input | Threads | OpenJPEG 2.5.4 | KDU 8.6.1 (1T) | neo-j2k (native) | neo-j2k (`openjp2.dll`) | neoj2k-rust | Native vs OPJ / KDU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 32 RGBA, 9/7 (20:1) | 1T | 0.0382 | 0.109 | **0.0167** | 0.0152 | **0.0148** | 2.29× / 6.53× |
+| 64 × 64 RGBA, 9/7 (20:1) | 1T | 0.0829 | 0.139 | **0.0491** | 0.0535 | 0.0550 | 1.69× / 2.84× |
+| 256 × 256 RGBA, 9/7 (20:1) | 1T | 1.949 | 1.595 | **1.154** | 1.214 | 1.304 | 1.69× / 1.38× |
+| 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T | 35.66 | 22.21 | **18.81** | 20.58 | 20.33 | 1.90× / 1.18× |
+| 4,096 × 4,096 RGBA, 9/7 (20:1) | 1T | 625.48 | **338.53** | 352.72 | 392.94 | 340.34 | 1.77× / 0.96× |
+| 512 × 512 RGBA, 9/7 (20:1) | 4T | 5.129 | 6.090 | **1.955** | 2.476 | 2.206 | 2.62× / 3.12× |
+| 1,024 × 1,024 RGBA, 9/7 (20:1) | 4T | 17.77 | 22.21 | **6.500** | 8.932 | 8.247 | 2.73× / 3.42× |
+| 2,048 × 2,048 RGBA, 9/7 (20:1) | 4T | 74.60 | 85.99 | **28.60** | 37.84 | 31.76 | 2.61× / 3.01× |
+| 4,096 × 4,096 RGBA, 9/7 (20:1) | 4T | 305.90 | 338.53 | **127.55** | 163.63 | 139.53 | 2.40× / 2.65× |
+| 128 × 128 RGBA, 5/3 lossless | 1T | 3.614 | 3.602 | **2.249** | 2.295 | 2.488 | 1.61× / 1.60× |
+| 1,024 × 1,024 RGBA, 5/3 lossless | 1T | 195.08 | 188.69 | **122.86** | 126.30 | 134.22 | 1.59× / 1.54× |
+| 128 × 128 RGBA, 5/3 lossless | 4T | 1.689 | 3.602 | **0.722** | 0.796 | 0.888 | 2.34× / 4.99× |
+| 256 × 256 RGBA, 5/3 lossless | 4T | 4.577 | 12.99 | **2.462** | 2.563 | 3.108 | 1.86× / 5.28× |
+| 1,024 × 1,024 RGBA, 5/3 lossless | 4T | 54.48 | 188.69 | **33.60** | 36.73 | 41.04 | 1.62× / 5.62× |
+| 4,096 × 4,096 RGBA, 5/3 lossless | 4T | 885.07 | 2,849.25 | **557.30** | 582.02 | 635.12 | 1.59× / 5.11× |
 
-### Decode with strict mode off
+### Decode — Public Domain / CC0 RGBA (*Venus globe*, 9/7 @ 20:1) & Viewer Cache
 
-| Input | OpenJPEG | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGBA, 5/3 | 0.3843 / 2.7 | 0.1720 / 6.0 | 0.1694 / 6.0 | 2.23× | 2.27× |
-| 64 × 64 RGB, 9/7 | 0.0918 / 44.6 | 0.0536 / 76.4 | 0.0577 / 71.0 | 1.71× | 1.59× |
-| 128 × 128 RGBA, 9/7 | 0.3617 / 45.3 | 0.1114 / 147.0 | 0.1204 / 136.1 | 3.25× | 3.00× |
-| 64 × 64 RGB → 16 × 16, 9/7 | 0.0289 / 8.8 | 0.0207 / 12.4 | 0.0267 / 9.6 | 1.40× | 1.08× |
-| 1,024 × 1,024 RGB, 9/7 | 13.2922 / 78.9 | 4.3805 / 239.4 | 4.2669 / 245.7 | 3.03× | 3.12× |
-| 4,096 × 4,096 grayscale, 9/7 | 81.3905 / 206.1 | 12.9250 / 1,298.0 | 12.0861 / 1,388.1 | 6.30× | 6.73× |
-| 2,048 × 64 RGBA, 5/3 | 1.7817 / 73.6 | 1.1832 / 110.8 | 1.3153 / 99.7 | 1.51× | 1.35× |
-| 1,024² RGB, 32 KiB prefix → 32², 9/7 | 0.1538 / 6.7 | 0.1173 / 8.7 | 0.1148 / 8.9 | 1.31× | 1.34× |
+Public RGBA corpus scaled from Wikimedia Commons *Venus globe - transparent background* (`4,096 × 4,096`
+RGBA, NASA public domain, SHA-256 `894aa18eda6c…`), plus geometric-mean timings across percentile-sampled
+RGBA textures from a local Second Life viewer cache:
 
-### Decode with strict mode on
+| Corpus & Bucket | Threads | OpenJPEG 2.5.4 | KDU 8.6.1 (1T) | neo-j2k (native) | neo-j2k (`openjp2.dll`) | neoj2k-rust | Native vs OPJ / KDU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CC0 64 × 64 RGBA, 9/7 | 1T | 0.0832 | 0.133 | **0.0437** | 0.0531 | 0.0441 | 1.90× / 3.05× |
+| CC0 256 × 256 RGBA, 9/7 | 1T | 2.314 | 1.840 | **1.314** | 1.379 | 1.357 | 1.76× / 1.40× |
+| CC0 1,024 × 1,024 RGBA, 9/7 | 1T | 40.17 | 25.83 | **19.23** | 21.86 | 21.81 | 2.09× / 1.34× |
+| CC0 4,096 × 4,096 RGBA, 9/7 | 1T | 688.50 | 394.98 | 352.98 | 398.88 | **347.06** | 1.95× / 1.12× |
+| CC0 1,024 × 1,024 RGBA, 9/7 | 4T | 18.43 | 25.83 | **6.368** | 8.872 | 9.231 | 2.89× / 4.06× |
+| CC0 4,096 × 4,096 RGBA, 9/7 | 4T | 311.83 | 394.98 | **119.87** | 159.98 | 147.57 | 2.60× / 3.29× |
+| Viewer cache 256 × 256 RGBA | 1T / 4T | 2.118 / 1.656 | 1.551 | **1.265 / 0.931** | 1.314 / 0.966 | 1.283 / **0.886** | 1.78× / 1.67× (4T) |
+| Viewer cache 512 × 512 RGBA | 1T / 4T | 9.633 / 5.534 | 5.934 | **4.992 / 2.017** | 5.781 / 2.671 | 5.427 / 2.420 | 2.74× / 2.94× (4T) |
+| Viewer cache 1,024 × 1,024 RGBA | 1T / 4T | 43.35 / 19.71 | 25.84 | **20.21 / 6.810** | 23.10 / 9.377 | 22.84 / 9.844 | 2.89× / 3.79× (4T) |
+| Viewer cache 2,048 × 2,048 RGBA | 1T / 4T | 277.66 / 88.89 | 116.59 | 113.84 / **36.92** | 119.42 / 45.48 | **107.00** / 55.16 | 2.41× / 3.16× (4T) |
 
-| Input | OpenJPEG | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGBA, 5/3 | 0.3803 / 2.7 | 0.1690 / 6.1 | 0.1681 / 6.1 | 2.25× | 2.26× |
-| 64 × 64 RGB, 9/7 | 0.0936 / 43.8 | 0.0545 / 75.2 | 0.0563 / 72.7 | 1.72× | 1.66× |
-| 128 × 128 RGBA, 9/7 | 0.2970 / 55.2 | 0.1098 / 149.3 | 0.1167 / 140.4 | 2.71× | 2.54× |
-| 64 × 64 RGB → 16 × 16, 9/7 | 0.0283 / 9.0 | 0.0207 / 12.4 | 0.0265 / 9.7 | 1.37× | 1.07× |
-| 1,024 × 1,024 RGB, 9/7 | 13.2544 / 79.1 | 4.2937 / 244.2 | 4.0631 / 258.1 | 3.09× | 3.26× |
-| 4,096 × 4,096 grayscale, 9/7 | 80.9836 / 207.2 | 13.0672 / 1,283.9 | 12.2120 / 1,373.8 | 6.20× | 6.63× |
-| 2,048 × 64 RGBA, 5/3 | 1.7653 / 74.2 | 1.2031 / 108.9 | 1.3103 / 100.0 | 1.47× | 1.35× |
+### Encode — Synthetic & Public CC0 RGBA (RLCP, 64 × 64 code-blocks, MCT, 1 layer)
 
-The 32 KiB prefix uses reduce 5 and Clamp. All three non-strict decoders returned
-identical samples. All three strict decoders rejected that prefix, so strict mode
-has no successful partial-image throughput row.
+`neo-j2k` C++, `openjp2.dll`, `neoj2k-rust`, and OpenJPEG 2.5.4 produce byte-identical codestreams.
 
-### Encode
+| Input | Threads | OpenJPEG 2.5.4 | KDU 8.6.1 (1T) | neo-j2k C++ | neoj2k-rust | C++ vs OPJ / KDU | Rust vs OPJ / KDU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Synthetic 64 × 64 RGBA, 9/7 (20:1) | 1T | 1.469 | 1.350 | 0.888 | **0.744** | 1.66× / 1.52× | 1.97× / 1.81× |
+| Synthetic 256 × 256 RGBA, 9/7 (20:1) | 1T | 13.85 | 11.50 | 8.668 | **8.095** | 1.60× / 1.33× | 1.71× / 1.42× |
+| Synthetic 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T | 201.50 | 163.81 | 134.10 | **122.12** | 1.50× / 1.22× | 1.65× / 1.34× |
+| Synthetic 1,024 × 1,024 RGBA, 9/7 (20:1) | 4T | 58.06 | 163.81 | 38.43 | **35.11** | 1.51× / 4.26× | 1.65× / 4.67× |
+| Synthetic 4,096 × 4,096 RGBA, 9/7 (20:1) | 4T | 920.74 | 2,405.80 | 601.77 | **553.92** | 1.53× / 4.00× | 1.66× / 4.34× |
+| Synthetic 1,024 × 1,024 RGBA, 5/3 lossless | 1T | 207.88 | 172.94 | 135.51 | **128.32** | 1.53× / 1.28× | 1.62× / 1.35× |
+| Synthetic 1,024 × 1,024 RGBA, 5/3 lossless | 4T | 58.41 | 172.94 | 38.48 | **36.54** | 1.52× / 4.49× | 1.60× / 4.73× |
+| CC0 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T | 112.49 | 84.25 | 84.46 | **73.96** | 1.33× / 1.00× | 1.52× / 1.14× |
+| CC0 1,024 × 1,024 RGBA, 9/7 (20:1) | 4T | 35.40 | 84.25 | 26.96 | **22.80** | 1.31× / 3.12× | 1.55× / 3.70× |
+| CC0 4,096 × 4,096 RGBA, 9/7 (20:1) | 4T | 421.92 | 736.41 | 315.84 | **265.86** | 1.34× / 2.33× | 1.59× / 2.77× |
 
-**Strict mode is a decoder setting.** These three encoder APIs have no strict-on or
-strict-off option, so the encode table has one measurement per configuration.
-All three produced identical codestream bytes. Settings are one tile, RLCP, six
-resolutions, 64 × 64 codeblocks, MCT, and one layer retaining every coding pass.
-
-| Input | OpenJPEG | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGB, 5/3 | 0.2801 / 3.7 | 0.1251 / 8.2 | 0.1110 / 9.2 | 2.24× | 2.52× |
-| 32 × 32 RGB, 9/7 | 0.3209 / 3.2 | 0.1129 / 9.1 | 0.1159 / 8.8 | 2.84× | 2.77× |
-| 64 × 64 RGB, 5/3 | 0.9892 / 4.1 | 0.6278 / 6.5 | 0.6241 / 6.6 | 1.58× | 1.59× |
-| 64 × 64 RGB, 9/7 | 1.1716 / 3.5 | 0.6468 / 6.3 | 0.6809 / 6.0 | 1.81× | 1.72× |
-| 128 × 128 RGB, 5/3 | 3.4779 / 4.7 | 2.4384 / 6.7 | 2.4172 / 6.8 | 1.43× | 1.44× |
-| 128 × 128 RGB, 9/7 | 4.3060 / 3.8 | 2.5334 / 6.5 | 2.6090 / 6.3 | 1.70× | 1.65× |
-
-Rust 1.100.0 uses release optimization, fat LTO and one codegen unit. C++ and
-OpenJPEG use GCC/G++ 16.2.1 Release builds with strict floating-point settings.
-Each decode creates a fresh codec and writes caller-owned I32 planes. OpenJPEG
-allocates internal planes and copies them out. Encode timings include codec
-creation, pixel conversion, allocation, owned output and teardown. File I/O and
-caller decode-buffer allocation are excluded. Every workload's samples or encoded
-bytes are compared before and after timing.
-
-### neo-j2k, neoj2k-rust and KDU
-
-Separate **Windows** measurements use the same C++ and Rust source commits listed above,
-caller-owned interleaved U8 output and fresh serial decoders. C++ uses MSVC Release
-AVX2, Rust uses release x86-64-v3/fat LTO, and KDU is the recovered Kakadu 8.6.1
-`set_fast` path from Firestorm 81788. The adapter supports whole-file lossless
-decoding. Every output byte and both output guards matched in every timed batch.
-Cells again give **milliseconds / megapixels per second**. Speedup compares KDU time
-with each neo-j2k implementation's time.
-
-| Lossless 5/3 input | KDU 8.6.1 | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGB | 0.3434 / 3.0 | 0.1294 / 7.9 | 0.1274 / 8.0 | 2.65× | 2.69× |
-| 128 × 128 RGB | 3.6867 / 4.4 | 2.9245 / 5.6 | 2.6944 / 6.1 | 1.26× | 1.37× |
-| 512 × 512 RGB | 47.4046 / 5.5 | 34.1487 / 7.7 | 33.7239 / 7.8 | 1.39× | 1.41× |
-| 1,024 × 1,024 RGB | 185.1226 / 5.7 | 128.0617 / 8.2 | 127.5871 / 8.2 | 1.45× | 1.45× |
-| 2,048 × 64 RGBA | 2.1553 / 60.8 | 1.8688 / 70.1 | 1.7509 / 74.9 | 1.15× | 1.23× |
-
-
-The [benchmark report](doc/benchmarks/2026-11-27-strict-modes/README.md) contains
-source/build provenance, raw measurements, process variation and reproduction
-commands. The [three-way driver](https://github.com/anne-skydancer/neoj2k-rust/tree/814430b/tools/bench_three_way/README.md) and
-[KDU driver](https://github.com/anne-skydancer/neoj2k-rust/tree/814430b/tools/kdu_bench/README.md) describe the timed work. Historical figures
-remain in the dated reports under `doc/benchmarks/`.
+Earlier Linux single-thread / strict-mode measurements and drivers remain in the
+[November 27 benchmark report](doc/benchmarks/2026-11-27-strict-modes/README.md) and under
+`doc/benchmarks/`.
 
 ## Historical performance
 
@@ -278,7 +260,7 @@ time on that image is about the same on both systems (3,386 ms against 3,203), s
 
 The library starts no threads of its own. An application can lend it a pool of threads (an executor) before a decode. Lend it only
 when the machine has idle cores. An image is split across the lent threads only when its largest component has at least 2^18 samples
-(512 x 512), so smaller images gain nothing.
+(512 x 512), or 2^14 samples (128 x 128) with at least 16 KiB of coded bytes at full resolution, so tiny or sparse images pay no dispatch overhead.
 
 One thread decoding the same RGB 9/7 image again and again. Figures are decodes a second; in brackets the change in time per decode
 (minus is faster) and the speed-up factor.
