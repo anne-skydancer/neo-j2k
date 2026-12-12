@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026, Anne Skydancer (neo-j2k)
 """Fetch OpenJPEG's test data (github.com/uclouvain/openjpeg-data) at a pinned commit, sparse: the
-ISO/IEC 15444-4 class 1 streams and their reference images, and the other codestreams and JP2 files
-of input/conformance, which the header tests read (about 65 MB); with --all, the whole of
-input/conformance, baseline/conformance and input/nonregression.
+ISO/IEC 15444-4 class 0 and class 1 streams, JP2 conformance files, and their reference images, plus
+the other codestreams of input/conformance which the header tests read (about 71 MB); with --all,
+the whole of input/conformance, baseline/conformance and input/nonregression.
 
 The files' notice (input/conformance/COPYRIGHT) allows their use for testing conformance only, and
 openjpeg-data states no licence for the rest: they are fetched at test time, never committed or
@@ -37,8 +37,10 @@ def main():
         paths = ["/input/conformance/", "/baseline/conformance/", "/input/nonregression/"]
     else:
         paths = ["/input/conformance/COPYRIGHT", "/input/conformance/p0_*.j2k", "/input/conformance/p1_*.j2k",
-                 "/input/conformance/*.j2c", "/input/conformance/*.jp2",
-                 "/baseline/conformance/c1p0_*", "/baseline/conformance/c1p1_*"]
+                 "/input/conformance/hifi_*.j2k", "/input/conformance/*.j2c", "/input/conformance/*.jp2",
+                 "/baseline/conformance/c0p0_*", "/baseline/conformance/c0p1_*",
+                 "/baseline/conformance/c1p0_*", "/baseline/conformance/c1p1_*",
+                 "/baseline/conformance/hifi_*", "/baseline/conformance/jp2_*.tif"]
     dest = a.dest
     if not os.path.isdir(os.path.join(dest, ".git")):
         os.makedirs(dest, exist_ok=True)

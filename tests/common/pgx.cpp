@@ -78,12 +78,16 @@ std::optional<Pgx> read_pgx(const std::string& path, std::string* why)
         fail(why, "no whitespace after the header");
         return std::nullopt;
     }
-    ++p;  // one whitespace byte ends the header
+    const char term = static_cast<char>(b[p]);
+    ++p;  // one whitespace terminator ends the header (\r\n counts as one DOS line break)
     out.depth = int(depth);
     out.width = int(w);
     out.height = int(h);
     const std::size_t bytes_per = depth <= 8 ? 1 : depth <= 16 ? 2 : 4;
     const std::size_t n = std::size_t(w) * std::size_t(h);
+    if (term == '\r' && p < b.size() && b[p] == '\n' && b.size() - (p + 1) >= n * bytes_per) {
+        ++p;
+    }
     if (b.size() - p < n * bytes_per) {
         fail(why, "samples cut");
         return std::nullopt;

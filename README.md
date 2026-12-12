@@ -8,8 +8,10 @@ library or as a shared library (`neoj2k.dll`, `libneoj2k.so`).
 
 - The API is OpenJPEG's, under `nj2k_` names, with a compile-time `opj_*` compatibility header, so code written
   for OpenJPEG builds against neo-j2k unchanged (`doc/api.md`).
-- Decodes are bit-identical to OpenJPEG 2.5.4 where stated below ("Identical output"). Where OpenJPEG departs
-  from the standard, neo-j2k follows the standard and lists the departure with its test (`doc/departures.md`).
+- Decodes are bit-identical to OpenJPEG 2.5.4 where stated below ("Identical output"), and qualified directly
+  against ISO/IEC 15444-4:2024 / ITU-T Rec. T.803:2024 Class 0, Class 1, Annex G JP2, and Annex D encoder suites
+  (`doc/compliance.md`). Where OpenJPEG departs from the standard, neo-j2k follows the standard and lists the
+  departure with its test (`doc/departures.md`).
 - Resources are bounded: decoder limits cap the work and the memory a codestream can ask for, checked from its
   headers before anything is allocated.
 - The library starts no threads. A host lends it an executor when it has idle cores (`doc/api.md`).
@@ -53,7 +55,7 @@ Licence: BSD-2-Clause (`LICENSE`). Code ported from OpenJPEG keeps its own BSD-2
 cmake --preset windows-msvc          # also windows-clang-cl, windows-msvc-asan, windows-clang-cl-asan,
 cmake --build --preset windows-msvc  # linux-gcc, linux-gcc-scalar, linux-clang, linux-clang-asan-ubsan,
                                      # linux-clang-tsan, linux-clang-fuzz
-python -I tools/fetch_testdata.py    # ISO 15444-4 class 1 data for the conformance test
+python -I tools/fetch_testdata.py    # ISO 15444-4 class 0, class 1 & JP2 conformance data
 ctest --preset windows-msvc
 ```
 
@@ -100,7 +102,7 @@ supplies `NJ2K_RUST_SHIM_SOURCE` when it builds this C++ repository for differen
 | `bench/` | the bench (`nj2k_bench`, `doc/bench.md`) |
 | `tools/` | corpus generator, oracle sync, compatibility-header generator, export, object and header checks |
 | `abi/` | the shared library's export list |
-| `doc/` | API, oracle, testing, bench, departures, stages |
+| `doc/` | API, compliance statement (`doc/compliance.md`), oracle, testing, bench, departures, stages |
 
 ## Identical output
 
