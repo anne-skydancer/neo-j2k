@@ -227,7 +227,7 @@ struct Walk {
         constexpr std::uint64_t kDenseTileSamples = 16384U;  // 128 x 128
         constexpr std::size_t kDenseTileBytes = 16384U;      // 16 KiB coded bitstream (e.g. 128^2/256^2 lossless 5/3)
         const std::uint64_t samples = t.largest_component_samples();
-        const bool dense = samples >= kDenseTileSamples && tile_bytes >= kDenseTileBytes;
+        const bool dense = d.reduce == 0 && samples >= kDenseTileSamples && tile_bytes >= kDenseTileBytes;
         if (!have_jobs || (samples < d.parallel_tile && !dense)) {
             return false;
         }
