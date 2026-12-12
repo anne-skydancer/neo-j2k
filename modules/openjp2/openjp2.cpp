@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -54,22 +53,15 @@
 
 namespace {
 
-// The name the pool's threads carry (a debugger lists them, and the tests count them): the thread
-// description on Windows 10 and later, looked up at run time so that older Windows still load the library,
-// and the thread name on Linux (at most 15 characters).
+#if !defined(_WIN32)
+// The name the pool's threads carry on Linux (at most 15 characters).
 void name_this_thread() noexcept
 {
-#if defined(_WIN32)
-    using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
-    if (HMODULE kernel = GetModuleHandleW(L"kernel32.dll")) {
-        if (auto set = reinterpret_cast<SetDescription>(reinterpret_cast<void*>(GetProcAddress(kernel, "SetThreadDescription")))) {
-            set(GetCurrentThread(), L"openjp2-worker");
-        }
-    }
-#elif defined(__linux__)
+#if defined(__linux__)
     pthread_setname_np(pthread_self(), "openjp2-worker");
 #endif
 }
+#endif
 
 // A decode is cut into at most 64 parts (doc/api.md, threads in one image), so more threads would idle.
 constexpr int kMaxThreads = 64;
@@ -77,26 +69,31 @@ constexpr int kMaxThreads = 64;
 // Shared lazy worker pool for opj_codec_set_threads:
 //  - opj_codec_set_threads stores only the requested concurrency on the codec's executor (zero thread spawn).
 //  - Small images that stay serial inside neo-j2k never spawn or wake workers.
-//  - Large images reuse warm workers across consecutive codecs without OS thread create/join churn.
-//  - Idle workers exit on their own after kIdleMs with no open work, so DLL unload never joins threads
-//    under the Windows loader lock.
-constexpr auto kIdleTimeout = std::chrono::milliseconds(500);
-
+//  - On Windows, parallel_for submits work to the OS thread pool (WaitForThreadpoolWorkCallbacks finishes
+//    before parallel_for returns: zero DllMain loader-lock join, zero FreeLibrary race, zero heap globals).
+//  - On POSIX, a module-static SharedPool grows joinable workers lazily and joins them in ~SharedPool() on
+//    dlclose or process exit (zero LeakSanitizer leaks, zero dlclose unmap race).
 class SharedPool {
 public:
-    static SharedPool& instance() noexcept
-    {
-        // Process-lifetime singleton: never destroyed during DllMain so waking idle workers cannot race
-        // with static destruction on process exit.
-        static SharedPool* p = new SharedPool();
-        return *p;
-    }
-
     static nj2k_executor_t make_executor(std::uint32_t total_threads) noexcept
     {
         return nj2k_executor_t{sizeof(nj2k_executor_t), total_threads, &SharedPool::run,
                                reinterpret_cast<void*>(static_cast<std::uintptr_t>(total_threads))};
     }
+
+#if !defined(_WIN32)
+    ~SharedPool()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (std::thread& t : threads_) {
+            t.join();
+        }
+    }
+#endif
 
 private:
     SharedPool() = default;
@@ -107,14 +104,10 @@ private:
         void* ctx;
         std::uint32_t count;
         std::atomic<std::uint32_t> next{0};
+#if !defined(_WIN32)
         std::uint32_t users = 0;  // workers between picking the batch and leaving it (under mutex_)
+#endif
     };
-
-    static void run(void* user, NJ2K_UINT32 count, nj2k_job_fn job, void* ctx)
-    {
-        const auto max_threads = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(user));
-        instance().parallel_for(max_threads, count, job, ctx);
-    }
 
     static void drain(Batch& b) noexcept
     {
@@ -124,25 +117,48 @@ private:
         }
     }
 
-    void parallel_for(std::uint32_t max_threads, std::uint32_t count, nj2k_job_fn job, void* ctx)
+    static void run(void* user, NJ2K_UINT32 count, nj2k_job_fn job, void* ctx)
     {
+        const auto max_threads = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(user));
         if (count <= 1 || max_threads <= 1) {
             for (std::uint32_t i = 0; i < count; ++i) {
                 job(ctx, i);
             }
             return;
         }
+#if defined(_WIN32)
         Batch b{job, ctx, count};
         const std::uint32_t need = std::min(max_threads, count) - 1;
+        PTP_WORK tp = CreateThreadpoolWork(
+            [](PTP_CALLBACK_INSTANCE, PVOID p, PTP_WORK) noexcept { drain(*static_cast<Batch*>(p)); }, &b, nullptr);
+        if (tp) {
+            for (std::uint32_t i = 0; i < need; ++i) {
+                SubmitThreadpoolWork(tp);
+            }
+        }
+        drain(b);
+        if (tp) {
+            WaitForThreadpoolWorkCallbacks(tp, FALSE);
+            CloseThreadpoolWork(tp);
+        }
+#else
+        static SharedPool pool;
+        pool.parallel_for(max_threads, count, job, ctx);
+#endif
+    }
+
+#if !defined(_WIN32)
+    void parallel_for(std::uint32_t max_threads, std::uint32_t count, nj2k_job_fn job, void* ctx)
+    {
+        Batch b{job, ctx, count};
+        const std::uint32_t need = std::min<std::uint32_t>(std::min(max_threads, count) - 1, kMaxThreads - 1);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             open_.push_back(&b);
-            while (live_workers_ < need && live_workers_ < static_cast<std::uint32_t>(kMaxThreads - 1)) {
-                ++live_workers_;
+            while (threads_.size() < need) {
                 try {
-                    std::thread([this] { work(); }).detach();
+                    threads_.emplace_back([this] { work(); });
                 } catch (...) {
-                    --live_workers_;
                     break;
                 }
             }
@@ -160,17 +176,16 @@ private:
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             Batch* b = nullptr;
-            auto pick = [&] {
+            wake_.wait(lock, [&] {
                 for (Batch* o : open_) {
                     if (o->next.load(std::memory_order_relaxed) < o->count) {
                         b = o;
                         return true;
                     }
                 }
-                return false;
-            };
-            if (!wake_.wait_for(lock, kIdleTimeout, pick)) {
-                --live_workers_;
+                return stop_;
+            });
+            if (!b) {
                 return;
             }
             ++b->users;
@@ -186,7 +201,9 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_, left_;
     std::vector<Batch*> open_;
-    std::uint32_t live_workers_ = 0;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+#endif
 };
 
 // What opj_version() returns, which a viewer prints after "Runtime:" and keys its texture cache on. FIVE
