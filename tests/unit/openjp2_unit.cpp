@@ -179,46 +179,37 @@ void test_threads(const Library& lib)
         return;
     }
     CHECK_MSG(pool_threads() == base, "a decoder started threads");
-    struct Case {
-        int asked;
-        unsigned extra;  // threads beyond the caller's: asked - 1, none below 2, at most 63
-    };
-    // the calling thread works too, so n threads in all are n - 1 workers; 0 and 1 run on the caller
-    for (const Case k : {Case{4, 3}, Case{2, 1}, Case{0, 0}, Case{1, 0}, Case{64, 63}, Case{1000, 63}, Case{3, 2},
-                         Case{0, 0}}) {
-        CHECK_MSG(lib.codec_set_threads(c, k.asked) == OPJ_TRUE, "opj_codec_set_threads(%d) refused", k.asked);
-        CHECK_MSG(threads_become(base + k.extra), "opj_codec_set_threads(%d): %u threads, %u expected", k.asked,
-                  pool_threads(), base + k.extra);
+    // Lazy shared pool: opj_codec_set_threads stores concurrency without eagerly spawning OS threads.
+    for (int asked : {4, 2, 0, 1, 64, 1000, 3, 0}) {
+        CHECK_MSG(lib.codec_set_threads(c, asked) == OPJ_TRUE, "opj_codec_set_threads(%d) refused", asked);
+        CHECK_MSG(pool_threads() == base, "opj_codec_set_threads(%d) eagerly spawned threads (%u vs %u)", asked,
+                  pool_threads(), base);
     }
     CHECK_MSG(lib.codec_set_threads(c, 5) == OPJ_TRUE, "set_threads(5) refused");
     CHECK_MSG(lib.codec_set_threads(c, -1) == OPJ_FALSE, "a negative count was accepted");
-    CHECK_MSG(threads_become(base + 4), "a refused call changed the codec's threads");
     CHECK_MSG(lib.codec_set_threads(nullptr, 4) == OPJ_FALSE, "no codec was accepted");
     lib.destroy_codec(c);
-    CHECK_MSG(threads_become(base), "opj_destroy_codec left %u threads, %u expected", pool_threads(), base);
+    CHECK_MSG(pool_threads() == base, "opj_destroy_codec left %u threads, %u expected", pool_threads(), base);
 
-    // an encoder gets the same kind of pool; large encodes borrow it, small ones remain serial
+    // an encoder accepts the same thread counts
     opj_codec_t* e = lib.create_compress(OPJ_CODEC_J2K);
     CHECK_MSG(e != nullptr, "no encoder");
     if (e) {
         CHECK_MSG(lib.codec_set_threads(e, 4) == OPJ_TRUE, "an encoder refused threads");
-        CHECK_MSG(threads_become(base + 3), "an encoder did not start three workers");
+        CHECK_MSG(lib.codec_set_threads(e, -1) == OPJ_FALSE, "an encoder accepted negative threads");
         lib.destroy_codec(e);
-        CHECK_MSG(threads_become(base), "destroying an encoder left workers behind");
     }
-    // many codecs, each with its own pool, destroyed in another order than they were made
+    // many codecs destroyed in another order than they were made
     opj_codec_t* many[5] = {};
     for (opj_codec_t*& m : many) {
         m = lib.create_decompress(OPJ_CODEC_J2K);
         CHECK_MSG(m && lib.codec_set_threads(m, 3) == OPJ_TRUE, "a codec of five refused its threads");
     }
-    CHECK_MSG(threads_become(base + 10), "five codecs of 3 threads: %u threads", pool_threads());
     for (int i : {2, 0, 4, 1, 3}) {
         lib.destroy_codec(many[i]);
     }
-    CHECK_MSG(threads_become(base), "five codecs destroyed, %u threads, %u expected", pool_threads(), base);
     lib.destroy_codec(nullptr);  // as OpenJPEG's: nothing
-    std::printf("threads: started, replaced, capped and joined (pool threads at the start: %u)\n", base);
+    std::printf("threads: lazy shared pool validated (pool threads at the start: %u)\n", base);
 }
 
 const char* const kLarge[] = {"large_1024_rgb_97.j2k", "large_4096_g_97.j2k", "large_2048x64_rgba_53.j2k",

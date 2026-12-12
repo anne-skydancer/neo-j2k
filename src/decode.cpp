@@ -222,9 +222,13 @@ struct Walk {
     // images with or without an executor): per run a Tier-1 scratch (28 KiB) with room for the
     // largest code-block of its run (over all runs at most the tile's coded bytes, which the decoder
     // holds already), per part a wavelet line, and 8 bytes per code-block (its estimated cost).
-    bool threaded_tile(Tile& t, TileJobs& tj) noexcept
+    bool threaded_tile(Tile& t, TileJobs& tj, std::size_t tile_bytes) noexcept
     {
-        if (!have_jobs || t.largest_component_samples() < d.parallel_tile) {
+        constexpr std::uint64_t kDenseTileSamples = 16384U;  // 128 x 128
+        constexpr std::size_t kDenseTileBytes = 16384U;      // 16 KiB coded bitstream (e.g. 128^2/256^2 lossless 5/3)
+        const std::uint64_t samples = t.largest_component_samples();
+        const bool dense = d.reduce == 0 && samples >= kDenseTileSamples && tile_bytes >= kDenseTileBytes;
+        if (!have_jobs || (samples < d.parallel_tile && !dense)) {
             return false;
         }
         bool ok = d.blocks.grow(d.allocator, t.cblk_costs_bytes());
@@ -1435,7 +1439,7 @@ struct Walk {
         }
         TileJobs tj;
         tile_exec = nullptr;
-        if (st == NJ2K_OK && threaded_tile(t, tj)) {
+        if (st == NJ2K_OK && threaded_tile(t, tj, in.size)) {
             tile_exec = &jobs;
         } else if (st == NJ2K_OK) {
             // Tier-2 takes disjoint contributions from these tile bytes. No one

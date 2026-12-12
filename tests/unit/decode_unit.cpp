@@ -2818,7 +2818,8 @@ void test_threads(const std::string& files)
             // a tile's largest component (a single-tile image's own)
             const std::uint64_t tile = tile_side ? tile_side * tile_side : std::uint64_t(mh->width()) * mh->height();
             const std::uint64_t plane = mh->width() * mh->height() * sizeof(std::int32_t);
-            if (tile >= nj2k::detail::kParallelTileFloor || plane >= nj2k::detail::kParallelClearBytes) {
+            if (tile >= nj2k::detail::kParallelTileFloor || plane >= nj2k::detail::kParallelClearBytes ||
+                (tile >= 16384U && data.size() >= 16384U)) {
                 return;
             }
             (void)threaded_decode(codec, data, data.size(), NJ2K_SAMPLE_U8, Layout::BottomUpInterleaved, m, false);
@@ -2846,13 +2847,18 @@ void test_threads(const std::string& files)
         (void)threaded_decode(codec, large[0].second, large[0].second.size(), NJ2K_SAMPLE_U8,
                               Layout::BottomUpInterleaved, m, false);
         CHECK_MSG(pool.batches() > big, "the executor was not used for a 2051 x 2051 RGB image");
-        // the floor at the default thresholds: a single tile of 512 x 512 (2^18 samples) is threaded, one of
-        // 511 x 511 is not
+        // the floor at the default thresholds: a single tile of 512 x 512 (2^18 samples) is threaded;
+        // 511 x 511 is also threaded when dense (>= 16 KiB coded bytes at reduce 0)
         const std::uint64_t edge = pool.batches();
         (void)threaded_decode(codec, one511, one511.size(), NJ2K_SAMPLE_U8, Layout::BottomUpInterleaved, m, false);
-        CHECK_MSG(pool.batches() == edge, "the executor ran a batch for a single 511 x 511 tile");
+        if (one511.size() >= 16384U) {
+            CHECK_MSG(pool.batches() > edge, "the executor was not used for a dense 511 x 511 tile");
+        } else {
+            CHECK_MSG(pool.batches() == edge, "the executor ran a batch for a sparse 511 x 511 tile");
+        }
+        const std::uint64_t edge512 = pool.batches();
         (void)threaded_decode(codec, one512, one512.size(), NJ2K_SAMPLE_U8, Layout::BottomUpInterleaved, m, false);
-        CHECK_MSG(pool.batches() > edge, "the executor was not used for a single 512 x 512 tile");
+        CHECK_MSG(pool.batches() > edge512, "the executor was not used for a single 512 x 512 tile");
         // the floor applies to the decoded size: a 1,024 x 1,024 image decoded at reduce 1 (512 x 512) is
         // threaded, at reduce 2 (256 x 256) it is not, RGB and grey alike (default thresholds)
         {

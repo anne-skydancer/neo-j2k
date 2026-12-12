@@ -53,53 +53,36 @@
 
 namespace {
 
-// The name the pool's threads carry (a debugger lists them, and the tests count them): the thread
-// description on Windows 10 and later, looked up at run time so that older Windows still load the library,
-// and the thread name on Linux (at most 15 characters).
+#if !defined(_WIN32)
+// The name the pool's threads carry on Linux (at most 15 characters).
 void name_this_thread() noexcept
 {
-#if defined(_WIN32)
-    using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
-    if (HMODULE kernel = GetModuleHandleW(L"kernel32.dll")) {
-        if (auto set = reinterpret_cast<SetDescription>(reinterpret_cast<void*>(GetProcAddress(kernel, "SetThreadDescription")))) {
-            set(GetCurrentThread(), L"openjp2-worker");
-        }
-    }
-#elif defined(__linux__)
+#if defined(__linux__)
     pthread_setname_np(pthread_self(), "openjp2-worker");
 #endif
 }
+#endif
 
 // A decode is cut into at most 64 parts (doc/api.md, threads in one image), so more threads would idle.
 constexpr int kMaxThreads = 64;
 
-// The pool behind one decoder's opj_codec_set_threads: workers started once and joined when the codec is
-// destroyed (or its threads set again), whose parallel_for queues a batch of jobs, wakes the workers, runs
-// jobs itself while any is unclaimed and returns when every job has returned. A caller never waits for a
-// job it could run itself, so nothing deadlocks with every worker busy. The same design as the tests'
-// pool (tests/common/thread_pool.h), which the ThreadSanitizer job exercises.
-class Pool {
+// Shared lazy worker pool for opj_codec_set_threads:
+//  - opj_codec_set_threads stores only the requested concurrency on the codec's executor (zero thread spawn).
+//  - Small images that stay serial inside neo-j2k never spawn or wake workers.
+//  - On Windows, parallel_for submits work to the OS thread pool (WaitForThreadpoolWorkCallbacks finishes
+//    before parallel_for returns: zero DllMain loader-lock join, zero FreeLibrary race, zero heap globals).
+//  - On POSIX, a module-static SharedPool grows joinable workers lazily and joins them in ~SharedPool() on
+//    dlclose or process exit (zero LeakSanitizer leaks, zero dlclose unmap race).
+class SharedPool {
 public:
-    // workers threads besides the caller; nullptr when memory or a thread is refused
-    static Pool* create(unsigned workers) noexcept
+    static nj2k_executor_t make_executor(std::uint32_t total_threads) noexcept
     {
-        Pool* p = new (std::nothrow) Pool;
-        if (!p) {
-            return nullptr;
-        }
-        try {
-            p->threads_.reserve(workers);
-            for (unsigned i = 0; i < workers; ++i) {
-                p->threads_.emplace_back([p] { p->work(); });
-            }
-        } catch (...) {
-            delete p;  // stops and joins the workers that did start
-            return nullptr;
-        }
-        return p;
+        return nj2k_executor_t{sizeof(nj2k_executor_t), total_threads, &SharedPool::run,
+                               reinterpret_cast<void*>(static_cast<std::uintptr_t>(total_threads))};
     }
 
-    ~Pool()
+#if !defined(_WIN32)
+    ~SharedPool()
     {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -110,19 +93,10 @@ public:
             t.join();
         }
     }
-
-    Pool(const Pool&) = delete;
-    Pool& operator=(const Pool&) = delete;
-
-    // threads in all, the calling thread included, as the codec cuts its stages
-    nj2k_executor_t executor() noexcept
-    {
-        return nj2k_executor_t{sizeof(nj2k_executor_t), static_cast<NJ2K_UINT32>(threads_.size() + 1), &Pool::run,
-                               this};
-    }
+#endif
 
 private:
-    Pool() = default;
+    SharedPool() = default;
 
     struct Batch {
         Batch(nj2k_job_fn j, void* c, std::uint32_t n) noexcept : job(j), ctx(c), count(n) {}
@@ -130,15 +104,11 @@ private:
         void* ctx;
         std::uint32_t count;
         std::atomic<std::uint32_t> next{0};
+#if !defined(_WIN32)
         std::uint32_t users = 0;  // workers between picking the batch and leaving it (under mutex_)
+#endif
     };
 
-    static void run(void* user, NJ2K_UINT32 count, nj2k_job_fn job, void* ctx)
-    {
-        static_cast<Pool*>(user)->parallel_for(count, job, ctx);
-    }
-
-    // claims and runs the batch's jobs until none is left
     static void drain(Batch& b) noexcept
     {
         for (std::uint32_t i = b.next.fetch_add(1, std::memory_order_relaxed); i < b.count;
@@ -147,19 +117,55 @@ private:
         }
     }
 
-    void parallel_for(std::uint32_t count, nj2k_job_fn job, void* ctx)
+    static void run(void* user, NJ2K_UINT32 count, nj2k_job_fn job, void* ctx)
     {
-        Batch b{job, ctx, count};
-        if (count > 1 && !threads_.empty()) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                open_.push_back(&b);
+        const auto max_threads = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(user));
+        if (count <= 1 || max_threads <= 1) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                job(ctx, i);
             }
-            wake_.notify_all();
+            return;
+        }
+#if defined(_WIN32)
+        Batch b{job, ctx, count};
+        const std::uint32_t need = std::min(max_threads, count) - 1;
+        PTP_WORK tp = CreateThreadpoolWork(
+            [](PTP_CALLBACK_INSTANCE, PVOID p, PTP_WORK) noexcept { drain(*static_cast<Batch*>(p)); }, &b, nullptr);
+        if (tp) {
+            for (std::uint32_t i = 0; i < need; ++i) {
+                SubmitThreadpoolWork(tp);
+            }
         }
         drain(b);
+        if (tp) {
+            WaitForThreadpoolWorkCallbacks(tp, FALSE);
+            CloseThreadpoolWork(tp);
+        }
+#else
+        static SharedPool pool;
+        pool.parallel_for(max_threads, count, job, ctx);
+#endif
+    }
+
+#if !defined(_WIN32)
+    void parallel_for(std::uint32_t max_threads, std::uint32_t count, nj2k_job_fn job, void* ctx)
+    {
+        Batch b{job, ctx, count};
+        const std::uint32_t need = std::min<std::uint32_t>(std::min(max_threads, count) - 1, kMaxThreads - 1);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            open_.push_back(&b);
+            while (threads_.size() < need) {
+                try {
+                    threads_.emplace_back([this] { work(); });
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+        wake_.notify_all();
+        drain(b);
         std::unique_lock<std::mutex> lock(mutex_);
-        // no worker can pick it up any more; those that did finish their jobs and leave it
         open_.erase(std::remove(open_.begin(), open_.end(), &b), open_.end());
         left_.wait(lock, [&] { return b.users == 0; });
     }
@@ -180,7 +186,7 @@ private:
                 return stop_;
             });
             if (!b) {
-                return;  // stopping, nothing left to do
+                return;
             }
             ++b->users;
             lock.unlock();
@@ -197,46 +203,8 @@ private:
     std::vector<Batch*> open_;
     bool stop_ = false;
     std::vector<std::thread> threads_;
+#endif
 };
-
-// The codecs that have a pool: opj_destroy_codec has only the codec to find it by. A list under a lock;
-// the library's objects hold no state of their own, and this module's one writable global is this.
-struct Slot {
-    nj2k_codec_t* codec;
-    Pool* pool;
-    Slot* next;
-};
-
-std::mutex g_slots_lock;
-Slot* g_slots = nullptr;
-
-// forgets the codec's pool and returns it (nullptr when it has none)
-Pool* take(nj2k_codec_t* codec) noexcept
-{
-    std::lock_guard<std::mutex> lock(g_slots_lock);
-    for (Slot** s = &g_slots; *s; s = &(*s)->next) {
-        if ((*s)->codec == codec) {
-            Slot* gone = *s;
-            Pool* pool = gone->pool;
-            *s = gone->next;
-            delete gone;
-            return pool;
-        }
-    }
-    return nullptr;
-}
-
-bool remember(nj2k_codec_t* codec, Pool* pool) noexcept
-{
-    Slot* s = new (std::nothrow) Slot{codec, pool, nullptr};
-    if (!s) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(g_slots_lock);
-    s->next = g_slots;
-    g_slots = s;
-    return true;
-}
 
 // What opj_version() returns, which a viewer prints after "Runtime:" and keys its texture cache on. FIVE
 // CHARACTERS AT MOST: Firestorm stores "OpenJPEG: 2.5.4, Runtime: <this>" in a 32-byte field of its texture
@@ -286,42 +254,16 @@ OPJ_EXPORT NJ2K_BOOL opj_codec_set_threads(nj2k_codec_t* p_codec, int num_thread
     if (!p_codec || num_threads < 0) {
         return NJ2K_FALSE;
     }
-    // The codec stops calling its earlier pool, and then the pool is joined. Trying the two setters also
-    // identifies which kind of codec this is without adding a public type query.
-    Pool* old = take(p_codec);
-    const bool decoder = nj2k_decoder_set_executor(p_codec, nullptr) != 0;
-    const bool encoder = !decoder && nj2k_encoder_set_executor(p_codec, nullptr) != 0;
-    if (!decoder && !encoder) {
-        delete old;
-        return NJ2K_FALSE;
-    }
-    delete old;
     const int total = std::min(num_threads, kMaxThreads);
-    if (total < 2) {
+    const nj2k_executor_t executor = SharedPool::make_executor(static_cast<std::uint32_t>(total));
+    const nj2k_executor_t* ptr = total >= 2 ? &executor : nullptr;
+    if (nj2k_decoder_set_executor(p_codec, ptr) != 0) {
         return NJ2K_TRUE;
     }
-    Pool* pool = Pool::create(static_cast<unsigned>(total - 1));
-    if (!pool) {
-        return NJ2K_FALSE;
-    }
-    const nj2k_executor_t executor = pool->executor();
-    const bool lent = decoder ? nj2k_decoder_set_executor(p_codec, &executor) != 0
-                              : nj2k_encoder_set_executor(p_codec, &executor) != 0;
-    if (!lent || !remember(p_codec, pool)) {
-        if (decoder) {
-            nj2k_decoder_set_executor(p_codec, nullptr);
-        } else {
-            nj2k_encoder_set_executor(p_codec, nullptr);
-        }
-        delete pool;
-        return NJ2K_FALSE;
-    }
-    return NJ2K_TRUE;
+    return nj2k_encoder_set_executor(p_codec, ptr) != 0 ? NJ2K_TRUE : NJ2K_FALSE;
 }
 
 OPJ_EXPORT void opj_destroy_codec(nj2k_codec_t* p_codec)
 {
-    Pool* pool = take(p_codec);
     nj2k_destroy_codec(p_codec);
-    delete pool;  // joins its threads: the codec is gone, and nothing calls them any more
 }
