@@ -52,6 +52,7 @@
 #include "encode.h"
 #include "fpenv.h"
 
+#include <atomic>
 #include <cmath>
 #include <climits>
 #include <cstdarg>
@@ -576,10 +577,13 @@ struct T1Jobs {
     EncTile* tile;
     T1Job* list;
     nj2k::detail::EncT1** t1;
+    nj2k::detail::Arena* worker_arenas;
     const double* mct_norms;
     std::uint32_t mct_numcomps;
-    std::uint32_t first;
-    std::uint8_t* ok;
+    std::uint32_t count;
+    std::atomic<std::uint32_t> next{0};
+    nj2k_status_t* status;
+    std::uint32_t* fail_idx;
     bool all_passes;
 };
 
@@ -602,14 +606,13 @@ inline void transpose_store_4x8_epi32(std::int32_t* dst, __m256i v0, __m256i v1,
 #endif
 
 // one code-block: its samples in the order of the coding passes, then its passes (opj_t1_cblk_encode_processor)
-void t1_job(void* ctx, std::uint32_t index) noexcept
+void encode_one_cblk(T1Jobs* j, std::uint32_t worker_id, std::uint32_t job_idx) noexcept
 {
     using namespace nj2k::detail;
-    auto* j = static_cast<T1Jobs*>(ctx);
     const Encoder& e = *j->e;
     const EncParams& p = e.params;
-    const T1Job& job = j->list[j->first + index];
-    EncT1* const t1 = j->t1[index];
+    const T1Job& job = j->list[job_idx];
+    EncT1* const t1 = j->t1[worker_id];
     EncComp& tilec = j->tile->comps[job.compno];
     EncRes& res = tilec.res[job.resno];
     EncBand& band = res.bands[job.bandno];
@@ -715,12 +718,35 @@ void t1_job(void* ctx, std::uint32_t index) noexcept
             }
         }
     }
+    bool encoded = false;
     if (j->all_passes) {
-        j->ok[index] = enc_t1_encode_all_passes(t1, cblk, band.bandno) ? 1 : 0;
+        encoded = enc_t1_encode_all_passes(t1, cblk, band.bandno);
     } else {
-        j->ok[index] = enc_t1_encode(t1, cblk, band.bandno, job.compno, tilec.numres - 1 - job.resno,
-                                     p.reversible, static_cast<double>(band.stepsize), j->mct_norms,
-                                     j->mct_numcomps) ? 1 : 0;
+        encoded = enc_t1_encode(t1, cblk, band.bandno, job.compno, tilec.numres - 1 - job.resno,
+                                p.reversible, static_cast<double>(band.stepsize), j->mct_norms,
+                                j->mct_numcomps);
+    }
+    if (!encoded) {
+        if (job_idx < j->fail_idx[worker_id]) {
+            j->fail_idx[worker_id] = job_idx;
+            j->status[worker_id] = NJ2K_E_LIMIT;
+        }
+        return;
+    }
+    if (!enc_t1_commit(t1, j->worker_arenas[worker_id], cblk)) {
+        if (job_idx < j->fail_idx[worker_id]) {
+            j->fail_idx[worker_id] = job_idx;
+            j->status[worker_id] = NJ2K_E_NO_MEMORY;
+        }
+    }
+}
+
+void t1_worker_job(void* ctx, std::uint32_t worker_id) noexcept
+{
+    auto* j = static_cast<T1Jobs*>(ctx);
+    for (std::uint32_t idx = j->next.fetch_add(1, std::memory_order_relaxed); idx < j->count;
+         idx = j->next.fetch_add(1, std::memory_order_relaxed)) {
+        encode_one_cblk(j, worker_id, idx);
     }
 }
 
@@ -738,36 +764,53 @@ nj2k_status_t encode_tile(Encoder& e, std::uint32_t* total) noexcept
         return NJ2K_E_NO_MEMORY;
     }
 
-    // the DC level shift (opj_tcd_dc_level_shift_encode), to floats for the 9/7 transform
-    for (std::uint32_t compno = 0; compno < p.numcomps; ++compno) {
-        std::uint32_t* d = static_cast<std::uint32_t*>(e.planes[compno]);
-        if (p.reversible) {
-            for (std::size_t i = 0; i < n; ++i) {
-                d[i] -= p.dc_shift;
-            }
-        } else {
-            for (std::size_t i = 0; i < n; ++i) {
-                const float f = static_cast<float>(static_cast<std::int32_t>(d[i] - p.dc_shift));
-                std::memcpy(&d[i], &f, sizeof(float));
-            }
-        }
-    }
-
-    // the colour transform of the first three components
-    if (p.mct) {
-        if (p.reversible) {
-            enc_rct(static_cast<std::int32_t*>(e.planes[0]), static_cast<std::int32_t*>(e.planes[1]),
-                    static_cast<std::int32_t*>(e.planes[2]), n);
-        } else {
-            enc_ict(static_cast<float*>(e.planes[0]), static_cast<float*>(e.planes[1]),
-                    static_cast<float*>(e.planes[2]), n);
-        }
-    }
-
     // Small images stay serial: executor dispatch is a loss there. A large image borrows the host's
-    // executor for independent component wavelets and Tier-1 code-blocks.
+    // executor for DC level-shift/MCT, independent component wavelets, and dynamic Tier-1 code-blocks.
     Jobs parallel;
     const bool threaded = n >= kParallelEncodeFloor && e.jobs(parallel);
+
+    // DC level shift + colour transform (fused per chunk, parallel on large images)
+    auto prep_chunk = [&](std::size_t lo, std::size_t hi) noexcept {
+        const std::size_t len = hi - lo;
+        for (std::uint32_t compno = 0; compno < p.numcomps; ++compno) {
+            std::uint32_t* d = static_cast<std::uint32_t*>(e.planes[compno]) + lo;
+            if (p.reversible) {
+                for (std::size_t i = 0; i < len; ++i) {
+                    d[i] -= p.dc_shift;
+                }
+            } else {
+                for (std::size_t i = 0; i < len; ++i) {
+                    const float f = static_cast<float>(static_cast<std::int32_t>(d[i] - p.dc_shift));
+                    std::memcpy(&d[i], &f, sizeof(float));
+                }
+            }
+        }
+        if (p.mct) {
+            if (p.reversible) {
+                enc_rct(static_cast<std::int32_t*>(e.planes[0]) + lo,
+                        static_cast<std::int32_t*>(e.planes[1]) + lo,
+                        static_cast<std::int32_t*>(e.planes[2]) + lo, len);
+            } else {
+                enc_ict(static_cast<float*>(e.planes[0]) + lo,
+                        static_cast<float*>(e.planes[1]) + lo,
+                        static_cast<float*>(e.planes[2]) + lo, len);
+            }
+        }
+    };
+    if (threaded) {
+        const std::uint32_t parts = parallel.width;
+        const std::size_t chunk = (n + parts - 1) / parts;
+        auto call = [&](std::uint32_t i) noexcept {
+            const std::size_t lo = std::size_t(i) * chunk;
+            if (lo < n) {
+                const std::size_t hi = lo + chunk < n ? lo + chunk : n;
+                prep_chunk(lo, hi);
+            }
+        };
+        parallel.run(parts, call);
+    } else {
+        prep_chunk(0, n);
+    }
     ResRect* rects = arena.make_array<ResRect>(p.numres);
     if (!rects) {
         return NJ2K_E_NO_MEMORY;
@@ -791,7 +834,21 @@ nj2k_status_t encode_tile(Encoder& e, std::uint32_t* total) noexcept
         }
     }
 
-    // Tier-1, one job a code-block (opj_tcd_t1_encode)
+    // Per-worker arenas for dynamic work-stealing T1 commit; kept alive through Tier-2 packet writing.
+    Arena* worker_arenas = nullptr;
+    std::uint32_t worker_arena_count = 0;
+    struct WorkerArenasGuard {
+        Arena* ptr;
+        std::uint32_t count;
+        ~WorkerArenasGuard() noexcept
+        {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                ptr[i].~Arena();
+            }
+        }
+    } worker_arenas_guard{nullptr, 0};
+
+    // Tier-1, dynamic work-stealing across all code-blocks (opj_tcd_t1_encode)
     {
         std::uint32_t count = 0;
         for (std::uint32_t compno = 0; compno < p.numcomps; ++compno) {
@@ -803,16 +860,31 @@ nj2k_status_t encode_tile(Encoder& e, std::uint32_t* total) noexcept
                 }
             }
         }
-        T1Jobs jobs = {};
+        T1Jobs jobs;
         jobs.e = &e;
         jobs.tile = &tile;
         jobs.list = arena.make_array<T1Job>(count);
         const std::uint32_t width = threaded && count > 1 ? (count < parallel.width ? count : parallel.width) : 1;
         jobs.t1 = arena.make_array<EncT1*>(width);
-        jobs.ok = arena.make_array<std::uint8_t>(width);
-        if ((count && !jobs.list) || !jobs.t1 || !jobs.ok) {
+        jobs.status = arena.make_array<nj2k_status_t>(width);
+        jobs.fail_idx = arena.make_array<std::uint32_t>(width);
+        jobs.count = count;
+        jobs.next.store(0, std::memory_order_relaxed);
+        worker_arenas = static_cast<Arena*>(arena.allocate(sizeof(Arena) * width, alignof(Arena)));
+        if ((count && !jobs.list) || !jobs.t1 || !jobs.status || !jobs.fail_idx || !worker_arenas) {
             return NJ2K_E_NO_MEMORY;
         }
+        for (std::uint32_t i = 0; i < width; ++i) {
+            new (&worker_arenas[i]) Arena();
+            worker_arenas[i].init(&e.allocator);
+            jobs.status[i] = NJ2K_OK;
+            jobs.fail_idx[i] = UINT32_MAX;
+        }
+        worker_arena_count = width;
+        worker_arenas_guard.ptr = worker_arenas;
+        worker_arenas_guard.count = worker_arena_count;
+        jobs.worker_arenas = worker_arenas;
+
         std::uint32_t made = 0;
         for (; made < width; ++made) {
             jobs.t1[made] = enc_t1_create(e.allocator);
@@ -831,6 +903,7 @@ nj2k_status_t encode_tile(Encoder& e, std::uint32_t* total) noexcept
             jobs.mct_norms = p.reversible ? kEncMctNorms : kEncMctNormsReal;
         } else {
             jobs.mct_numcomps = p.numcomps;
+            jobs.mct_norms = nullptr;
         }
         jobs.all_passes = true;
         for (std::uint32_t layno = 0; layno < p.numlayers; ++layno) {
@@ -854,34 +927,21 @@ nj2k_status_t encode_tile(Encoder& e, std::uint32_t* total) noexcept
                 }
             }
         }
-        nj2k_status_t t1_status = NJ2K_OK;
-        for (std::uint32_t first = 0; first < count && t1_status == NJ2K_OK; first += width) {
-            const std::uint32_t batch = count - first < width ? count - first : width;
-            jobs.first = first;
-            std::memset(jobs.ok, 0, batch);
-            if (threaded && batch > 1) {
-                auto call = [&jobs](std::uint32_t i) noexcept { t1_job(&jobs, i); };
-                parallel.run(batch, call);
+        if (count > 0) {
+            if (threaded && width > 1) {
+                auto call = [&jobs](std::uint32_t w) noexcept { t1_worker_job(&jobs, w); };
+                parallel.run(width, call);
             } else {
-                run_jobs(batch, t1_job, &jobs);
-            }
-            // Commit in the original code-block order. The arena and allocator are never touched
-            // concurrently, and allocation failures occur at the same logical point.
-            for (std::uint32_t i = 0; i < batch; ++i) {
-                if (!jobs.ok[i]) {
-                    t1_status = NJ2K_E_LIMIT;
-                    break;
-                }
-                const T1Job& job = jobs.list[first + i];
-                EncBand& band = tile.comps[job.compno].res[job.resno].bands[job.bandno];
-                EncCblk& cblk = band.cblks[job.cblkno];
-                if (!enc_t1_commit(jobs.t1[i], arena, cblk)) {
-                    t1_status = NJ2K_E_NO_MEMORY;
-                    break;
-                }
+                t1_worker_job(&jobs, 0);
             }
         }
+        nj2k_status_t t1_status = NJ2K_OK;
+        std::uint32_t first_fail = UINT32_MAX;
         for (std::uint32_t i = 0; i < width; ++i) {
+            if (jobs.status[i] != NJ2K_OK && jobs.fail_idx[i] < first_fail) {
+                first_fail = jobs.fail_idx[i];
+                t1_status = jobs.status[i];
+            }
             enc_t1_destroy(jobs.t1[i], e.allocator);
         }
         if (t1_status != NJ2K_OK) {
