@@ -21,14 +21,14 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       FLAVOUR: ${{ matrix.flavour }}
-      SOURCE_SHA: '5e545b67ed52600b63f4a6efd42b727b3237f608'
+      SOURCE_SHA: ${{ github.sha }}
     steps:
       - name: Preserve source bytes
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 1
           submodules: recursive
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -39,7 +39,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse HEAD^)" == "$SOURCE_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$SOURCE_SHA" ]]
           [[ "$GITHUB_REF_NAME" =~ ^ci/woody-check/([0-9]+)/([0-9]+)/([0-9a-f]{64})/([0-9a-f]{64})$ ]]
           pipeline=${BASH_REMATCH[1]}
           draft=${BASH_REMATCH[2]}
@@ -59,12 +60,6 @@ jobs:
           echo "$digest  payload.zip" | sha256sum -c -
           echo "DIGEST=$digest" >> "$GITHUB_ENV"
           echo "PIPELINE=$pipeline" >> "$GITHUB_ENV"
-      - name: Select the original build revision
-        shell: bash
-        run: |
-          set -eu
-          git switch --detach "$SOURCE_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Exercise the prebuilt target
         shell: bash
         run: python -I ci/woody/receive.py payload.zip "$DIGEST" "$PIPELINE"
