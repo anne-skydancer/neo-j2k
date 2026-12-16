@@ -3,7 +3,7 @@ when:
     branch: ci/woody-j2k
 labels:
   backend: local
-  hostname: "build-linux"
+  target: linux
 skip_clone: true
 steps:
   - name: qualify-linux

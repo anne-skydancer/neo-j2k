@@ -3,7 +3,7 @@ when:
     branch: ci/woody-j2k
 labels:
   backend: local
-  hostname: "build-windows"
+  target: windows
 skip_clone: true
 steps:
   - name: qualify-windows
