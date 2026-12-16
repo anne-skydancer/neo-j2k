@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: BSD-2-Clause
+name: Woody handoff
+on:
+  push:
+    branches: ['ci/woody-check/**']
+permissions: {}
+jobs:
+  qualify:
+    if: github.repository == 'anne-skydancer/neo-j2k' && github.event.created && !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2025, target: windows, flavour: windows64}
+          - {os: ubuntu-26.04, target: linux, flavour: linux64}
+          - {os: ubuntu-24.04, target: linux, flavour: linux64-lts}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: write # draft access, token supplied only to the API step and checkout
+    env:
+      TARGET: ${{ matrix.target }}
+      FLAVOUR: ${{ matrix.flavour }}
+      SOURCE_SHA: '5e545b67ed52600b63f4a6efd42b727b3237f608'
+    steps:
+      - name: Preserve source bytes
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          submodules: recursive
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Fetch and authenticate draft payload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD^)" == "$SOURCE_SHA" ]]
+          [[ "$GITHUB_REF_NAME" =~ ^ci/woody-check/([0-9]+)/([0-9]+)/([0-9a-f]{64})/([0-9a-f]{64})$ ]]
+          pipeline=${BASH_REMATCH[1]}
+          draft=${BASH_REMATCH[2]}
+          linux=${BASH_REMATCH[3]}
+          windows=${BASH_REMATCH[4]}
+          digest=$linux
+          if [[ "$TARGET" == windows ]]; then digest=$windows; fi
+          api="repos/$GITHUB_REPOSITORY/releases"
+          gh api "$api/$draft" > release.json
+          asset=$(jq -er --arg sha "$SOURCE_SHA" --arg tag "woody-$SOURCE_SHA-$pipeline" \
+            --arg file "$TARGET.zip" --arg digest "sha256:$digest" \
+            'select(.draft and .target_commitish==$sha and .tag_name==$tag) |
+            [.assets[] | select(.name==$file and .state=="uploaded" and .digest==$digest)] |
+            select(length==1) | .[0].id' release.json)
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "$api/assets/$asset" > payload.zip
+          echo "$digest  payload.zip" | sha256sum -c -
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "PIPELINE=$pipeline" >> "$GITHUB_ENV"
+      - name: Select the original build revision
+        shell: bash
+        run: |
+          set -eu
+          git switch --detach "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Exercise the prebuilt target
+        shell: bash
+        run: python -I ci/woody/receive.py payload.zip "$DIGEST" "$PIPELINE"
+      - name: Report candidate digests
+        shell: bash
+        run: sha256sum dist/*
