@@ -1,0 +1,26 @@
+when:
+  - event: manual
+    branch: ci/woody-j2k
+labels:
+  backend: local
+  hostname: "build-windows"
+skip_clone: true
+steps:
+  - name: qualify-windows
+    image: sh
+    commands:
+      - |
+        set -eu
+        export PATH=/build/toolchains/rust/cargo/bin:/usr/local/llvm23/bin:/usr/local/bin:/usr/bin:/bin
+        export HOME=/var/db/woodpecker RUSTUP_HOME=/build/toolchains/rust/rustup CARGO_HOME=/build/ci/cache/cargo
+        test "$(id -un)" = woodpecker
+        test "$CI_REPO" = 'anne-skydancer/neo-j2k'
+        test "$CI_PIPELINE_EVENT" = manual
+        test "$CI_COMMIT_BRANCH" = ci/woody-j2k
+        git init -q checkout
+        cd checkout
+        git fetch -q --no-tags --depth=1 https://github.com/anne-skydancer/neo-j2k.git "$CI_COMMIT_SHA"
+        git checkout -q --detach FETCH_HEAD
+        test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+        echo "PASS: $CI_REPO $CI_COMMIT_SHA"
+        exec /bin/sh ci/woody/windows.sh
