@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
 set -eu
 sdk=/build/sysroots/windows-msvc/amd64
 target=x86_64-pc-windows-msvc
@@ -22,7 +23,9 @@ cmake -G Ninja -S "$src" -B build "$@" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTAL
 cmake --build build --parallel 2
 cmake --install build
 test -s install/lib/neoj2k_static.lib
-set -- install/bin/neoj2k.dll install/bin/openjp2.dll
+cmake -G Ninja -S "$src" -B standalone "$@" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/install" -DCMAKE_INSTALL_LIBDIR=lib -DNJ2K_INSTALL=OFF -DNJ2K_BUILD_TESTS=OFF -DNJ2K_BUILD_BENCH=OFF -DNJ2K_BUILD_TOOLS=OFF -DNJ2K_BUILD_FUZZERS=OFF -DNJ2K_BUILD_STATIC=ON -DNJ2K_MSVC_STATIC_RUNTIME=ON -DNJ2K_SIMD=AVX2 -DNJ2K_BUILD_SHARED=OFF -DNJ2K_MODULE_OPENJP2=ON -DNJ2K_PROFILE_OPENSIM=ON
+cmake --build standalone --target neoj2k_openjp2 --parallel 2
+set -- install/bin/neoj2k.dll install/bin/openjp2.dll standalone/modules/openjp2/openjp2.dll
 python3 - "$@" <<'ENDPY'
 import re, subprocess,sys
 for p in sys.argv[1:]:
@@ -45,4 +48,4 @@ for p in sys.argv[1:]:
     if versions['GLIBC']>(2,39):sys.exit('Linux LTS direct glibc requirement exceeds 2.39: '+p)
     print('PASS: Linux LTS direct symbol limits',p)
 ENDPY
-echo 'PASS: cross-build and link only. Runtime and release packaging pending.'
+python3 -I ci/woody/bundle.py windows

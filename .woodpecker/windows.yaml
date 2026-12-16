@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 when:
   - event: manual
     branch: ci/woody-j2k
